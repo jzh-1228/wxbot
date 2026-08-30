@@ -698,7 +698,7 @@ class MessageProcessor:
         logger.error("消息进入死信 target=%s type=%s error=%s", receiver, kind, last_error)
         raise OutboundDeliveryError(last_error) from last_error
 
-    async def _handle_maibot_response(self, message):
+    async def _handle_maibot_response(self, message, _orig_created=None):
         if not self.outbound_enabled:
             return
         async with self._handler_semaphore:
@@ -733,7 +733,7 @@ class MessageProcessor:
                 getattr(getattr(message, "message_info", None), "message_id", None),
                 {"direction": direction, "message": payload},
                 exc,
-                created=getattr(self, "_replay_orig_created", None))
+                created=_orig_created)
             logger.exception("处理 MaiBot 回复失败")
 
     @staticmethod

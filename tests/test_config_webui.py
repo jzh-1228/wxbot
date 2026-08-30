@@ -180,7 +180,9 @@ class ConfigWebUIServerTest(TestCase):
         with self._post_json("/api/wechat-key/acquire", {"accountId": "account-1"}) as response:
             result = json.load(response)
         self.assertTrue(result["ok"])
-        self.assertTrue(self.started)
+        # acquire 只保存凭据并要求重启；核心进程启动由用户点击“启动”触发。
+        self.assertTrue(result["restartRequired"])
+        self.assertFalse(self.started)
         self.assertNotIn("dbKey", json.dumps(result))
 
     def test_page_has_click_only_automatic_acquisition_controls(self):

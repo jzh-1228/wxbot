@@ -33,13 +33,14 @@ class MessageTypeTests(unittest.TestCase):
                 "sender_id": "wxid_sender",
                 "content": "[link] Docs | https://example.com/docs",
                 "type": "text",
+                "wx_message_type": "link",
                 "timestamp": 1,
-                "wechat_app": {
+                "wx_app": {
                     "kind": "link",
                     "title": "Docs",
                     "url": "https://example.com/docs",
                 },
-                "wechat_location": {
+                "wx_location": {
                     "label": "Square",
                     "latitude": "31.23",
                     "longitude": "121.47",
@@ -53,8 +54,9 @@ class MessageTypeTests(unittest.TestCase):
         self.assertEqual(config["self_id"], "wxid_bot")
         self.assertEqual(config["platform_io_account_id"], "wxid_bot")
         self.assertEqual(config["platform_io_target_group_id"], "room@chatroom")
-        self.assertEqual(config["wechat_app"]["url"], "https://example.com/docs")
-        self.assertEqual(config["wechat_location"]["label"], "Square")
+        # 微信扩展字段统一使用 wx_* 命名；link 类型的 app 数据挂载为 wx_link。
+        self.assertEqual(config["wx_link"]["url"], "https://example.com/docs")
+        self.assertEqual(config["wx_location"]["label"], "Square")
 
     def test_private_chat_uses_native_wechat_ids(self):
         message = self.processor._build_message(

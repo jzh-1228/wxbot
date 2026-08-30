@@ -31,3 +31,14 @@ local_inbound/vendor/ffmpeg.exe
 bin/WeMai.VoiceHost.exe
 # Python 离线 wheel 缓存
 wheelhouse/
+
+# ===== maibot/ 子目录(MaiBot 部署副本)的本地运行内容 =====
+maibot/config/model_config.toml
+maibot/plugins/*/config.toml
+maibot/plugins/*/config_back/
+maibot/data/
+maibot/logs/
+maibot/.venv/
+maibot/**/__pycache__/
+maibot/bot_restart*.log
+maibot/first_run.log

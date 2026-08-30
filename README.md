@@ -6,6 +6,7 @@
 - [使用手册](USAGE.md) — 日常启停、配置速查、故障排查
 - [开发文档](DEVELOPMENT.md) — 模块职责、接口约定、设计决策、发布说明
 - [适配4113 技术说明](适配4113-技术说明.md) · [定时任务功能文档](定时任务功能文档.md)
+- [maibot/](maibot/DEPLOY_NOTES.md) — 内嵌的 MaiBot v1.2.3 部署源码（本地改动与运行说明见 DEPLOY_NOTES.md）
 
 WeMai 是 MaiBot 的 Windows 微信适配器：入站直接只读微信本地数据库，出站通过微信独立窗口 UI 发送。Node 运行时和数据库模块已随项目提供。
 

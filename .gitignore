@@ -1,0 +1,33 @@
+# ===== 敏感数据(含微信数据库密钥/凭据/聊天内容, 严禁提交) =====
+.env
+data/
+WeMai媒体/
+wemai_id_map.sqlite3
+wemai_id_map.sqlite3-shm
+wemai_id_map.sqlite3-wal
+.main_hwnd_cache
+
+# ===== 日志 =====
+wemai.log
+wemai_exit.log
+wemai_exit.log.*
+wx4py.log
+*.log
+
+# ===== Python =====
+.venv/
+__pycache__/
+*.pyc
+
+# ===== Node =====
+node_modules/
+
+# ===== 离线大体积运行时(随离线包分发, 不入 git) =====
+# Node.js 运行时 (~89MB)
+local_inbound/runtime/
+# FFmpeg 运行时 (~79MB), 许可证文本保留
+local_inbound/vendor/ffmpeg.exe
+# 语音宿主 (~69MB), 仅随离线包分发
+bin/WeMai.VoiceHost.exe
+# Python 离线 wheel 缓存
+wheelhouse/

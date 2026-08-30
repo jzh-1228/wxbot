@@ -65,7 +65,10 @@ function waitForAck(eventId, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       acknowledgements.delete(eventId);
-      reject(new Error(`Inbound acknowledgement timed out: ${eventId}`));
+      // 走 InboundRejectedError 的会话内退避重试，而不是 fatal 自杀：
+      // Python 侧处理慢（媒体等待/短暂阻塞）不应让整个 sidecar 崩溃并
+      // 回退水位；重复投递由 Python 侧按 message_id 幂等吸收。
+      reject(new InboundRejectedError(`Inbound acknowledgement timed out: ${eventId}`));
     }, timeoutMs);
     acknowledgements.set(eventId, {
       resolve(value) {

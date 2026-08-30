@@ -21,6 +21,15 @@
 | `config/bot_config.toml` | 人格（橘子/医保行业人设）、说话风格含"讲故事完整讲述+禁老梗+优先语音"例外规则 |
 | `plugins/xuqian13_tts-voice-plugin/plugin.py` | LLM 润色结果剥离 `<think>` 区块，防止推理内容念进语音/发给用户 |
 
+## 本地完整镜像与 git 忽略
+
+本地工作区是 `D:\MaiBot` 的**完整镜像**（含运行数据与依赖），但以下内容被 git 忽略（根 `.gitignore` + 本目录上游 `.gitignore` 双层防护），不推送到远程：
+
+- `config/model_config.toml`（大模型 Key）、`plugins/*/config.toml`（TTS Key）
+- `data/`（聊天记忆数据库）、`logs/`、`.venv/`（807MB）、`node_modules/`、`__pycache__/`
+
+克隆本仓库后运行前，需自行补齐上述配置与运行数据。
+
 ## 本副本未包含（随本地部署存在，不入库）
 
 - `config/model_config.toml` —— **含大模型 API Key**，需自行配置

@@ -83,6 +83,7 @@ VK_RETURN = 0x0D
 VK_V = 0x56
 WM_CLOSE = 0x0010
 WM_SETTEXT = 0x000C
+WM_GETTEXT = 0x000D
 WM_COMMAND = 0x0111
 
 # 主窗口逻辑布局（@96DPI 逻辑像素，相对窗口客户区左上角）：
@@ -821,7 +822,9 @@ class WeChatListenerCompat4113:
         fx = r.left + int(_SUB_FILE_ICON_LOGICAL[0] * scale)
         fy = r.bottom - int(_SUB_FILE_ICON_LOGICAL[1] * scale)
         self._click(fx, fy)
-        dlg = self._wait_file_dialog()
+        # 对话框必须属于微信进程；标题含警示/确认类关键词的一律拒绝，
+        # 防止把文件路径写进无关对话框并代点“确定”。
+        dlg = self._wait_file_dialog(pid=_window_pid(hwnd))
         if not dlg:
             raise RuntimeError("文件对话框未出现")
         edit = self._find_dialog_edit(dlg)
@@ -835,6 +838,8 @@ class WeChatListenerCompat4113:
             self._set_clipboard_text(text)
             self._key_combo(VK_CONTROL, VK_V)
         time.sleep(0.4)
+        if edit and self._dialog_edit_text(edit) != text:
+            raise RuntimeError("文件对话框文件名写入验证失败，拒绝确认")
         user32.SendMessageW(dlg, WM_COMMAND, 1, 0)  # IDOK
         time.sleep(0.8)
         self._press_enter(hwnd)
@@ -984,15 +989,43 @@ class WeChatListenerCompat4113:
             logger.exception("剪贴板图片载入异常")
             return False
 
-    def _wait_file_dialog(self, timeout=6.0):
+    def _wait_file_dialog(self, timeout=6.0, pid=None):
         deadline = time.time() + timeout
-        wechat_pids = None
         while time.time() < deadline:
             for hwnd in _enum_top_windows():
-                if _window_class(hwnd) == "#32770" and user32.IsWindowVisible(hwnd):
-                    return hwnd
+                if _window_class(hwnd) != "#32770" or not user32.IsWindowVisible(hwnd):
+                    continue
+                if pid is not None and _window_pid(hwnd) != pid:
+                    continue
+                if self._rejects_dialog_title(_window_title(hwnd)):
+                    continue
+                return hwnd
             time.sleep(0.25)
         return None
+
+    @staticmethod
+    def _rejects_dialog_title(title):
+        """标题含警示/确认类关键词的对话框绝不能写入路径并代点确定。"""
+        lowered = (title or "").strip().casefold()
+        if not lowered:
+            return False
+        return any(
+            token in lowered
+            for token in (
+                "错误", "警告", "确认", "删除", "提示", "失败",
+                "error", "warning", "confirm", "delete", "fail",
+            )
+        )
+
+    @staticmethod
+    def _dialog_edit_text(edit):
+        """读取对话框 Edit 控件文本，用于 IDOK 前验证文件名写入成功。"""
+        length = user32.SendMessageW(edit, WM_GETTEXT, 0, 0)
+        if length <= 0 or length > 65536:
+            return ""
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        user32.SendMessageW(edit, WM_GETTEXT, length + 1, ctypes.cast(buffer, ctypes.c_void_p))
+        return buffer.value
 
     def _find_dialog_edit(self, dlg):
         edit = user32.FindWindowExW(dlg, None, "Edit", None)

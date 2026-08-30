@@ -158,8 +158,10 @@ class LocalWechatListener:
             while self.running and not self.stop_event.is_set():
                 process = None
                 became_ready = False
+                ready_at = None
                 try:
                     process = self._spawn()
+                    ready_at = time.monotonic()
                     became_ready = self._consume_stdout(process)
                     if self.stop_event.is_set() or not self.running:
                         break
@@ -188,7 +190,11 @@ class LocalWechatListener:
                         if self._process is process:
                             self._process = None
                 if became_ready:
-                    restart_delay = 1.0
+                    # 只在本次 sidecar 存活满 5 分钟后才复位退避间隔，
+                    # 防止"重启→就绪→立刻再崩"的循环把退避永远重置为 1 秒。
+                    elapsed = (time.monotonic() - ready_at) if ready_at else 0.0
+                    if elapsed >= 300.0:
+                        restart_delay = 1.0
         finally:
             self.running = False
             self.ready_event.set()
@@ -266,9 +272,9 @@ class LocalWechatListener:
             )
         event_id = str(message.get("eventId") or "")
         payload = message.get("event")
-        if not event_id or not isinstance(payload, dict):
-            raise ValueError("本地入站事件缺少 eventId 或 payload")
         try:
+            if not event_id or not isinstance(payload, dict):
+                raise ValueError("本地入站事件缺少 eventId 或 payload")
             raw = payload.get("raw") if isinstance(payload.get("raw"), dict) else {}
             event = _InboundEvent(
                 group=str(payload.get("chatName") or payload.get("sessionId") or ""),
@@ -332,7 +338,13 @@ class LocalWechatListener:
                 process=process,
                 suppress_errors=True,
             )
-            raise
+            # 只 NACK 不 raise：Node 侧对 NACK 有会话级退避重试，进程级重启
+            # 会让水位回退并重启所有会话，一条坏消息不应拖垮整个入站。
+            logger.warning(
+                "入站事件处理失败，已 NACK 交回 sidecar 退避重试 event_id=%s: %s",
+                event_id,
+                exc,
+            )
 
     def _send_control(self, value, *, process=None, suppress_errors=False):
         process = process or self._process

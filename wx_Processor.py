@@ -479,7 +479,7 @@ class MessageProcessor:
                 except Exception:
                     logger.debug("图片目录 GC 失败", exc_info=True)
                 try:
-                    self._run_dead_letter_gc()
+                    await self._run_blocking(self._run_dead_letter_gc)
                 except Exception:
                     logger.debug("死信清理失败", exc_info=True)
             if now - last_id_map_gc_at >= ID_MAP_GC_INTERVAL_SECONDS:
@@ -2960,7 +2960,19 @@ class MessageProcessor:
             )
             db.execute("CREATE TABLE IF NOT EXISTS dead_letters (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                        "message_id TEXT, payload TEXT NOT NULL, error TEXT, created REAL NOT NULL, "
-                       "replayed INTEGER NOT NULL DEFAULT 0)")
+                       "replayed INTEGER NOT NULL DEFAULT 0, manual INTEGER NOT NULL DEFAULT 0)")
+            dead_letter_columns = {
+                row[1] for row in db.execute("PRAGMA table_info(dead_letters)")
+            }
+            if "manual" not in dead_letter_columns:
+                db.execute(
+                    "ALTER TABLE dead_letters ADD COLUMN "
+                    "manual INTEGER NOT NULL DEFAULT 0"
+                )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS dead_letters_ready_idx "
+                "ON dead_letters(replayed,manual,created)"
+            )
             # Clean up old replayed dead letters and ancient sent inbound rows
             # to prevent unbounded SQLite growth.
             db.execute("DELETE FROM dead_letters WHERE replayed=1 AND created<?",
@@ -2971,6 +2983,11 @@ class MessageProcessor:
                        (time.time() - 86400 * 30,))
 
     def _store_dead_letter(self, message_id, payload, error, created=None):
+        # retry_safe=False 表示"已开始发送、结果未知"，自动补发可能重复发送，
+        # 必须以可识别标记持久化，重放时跳过。
+        error_text = str(error)
+        if getattr(error, "retry_safe", True) is False:
+            error_text = "[not-retry-safe] " + error_text
         with self._connect() as db:
             count = db.execute("SELECT COUNT(*) FROM dead_letters WHERE replayed=0").fetchone()[0]
             if count >= SEND_QUEUE_SIZE * 10:
@@ -2979,7 +2996,7 @@ class MessageProcessor:
                            "WHERE replayed=0 ORDER BY id LIMIT 1)")
             db.execute("INSERT INTO dead_letters(message_id,payload,error,created) VALUES(?,?,?,?)",
                        (message_id, json.dumps(payload, ensure_ascii=False, default=str),
-                        str(error), float(created or time.time())))
+                        error_text, float(created or time.time())))
 
     async def _outbound_replay_loop(self, interval=300.0):
         """出站死信自动补发: 启动 30 秒后先补一轮, 之后每 interval 秒一轮。
@@ -2991,7 +3008,7 @@ class MessageProcessor:
         await asyncio.sleep(30.0)
         while True:
             try:
-                replayed = await asyncio.to_thread(self.replay_dead_letters, 20)
+                replayed = await asyncio.to_thread(self.replay_dead_letters, 50)
                 if replayed:
                     logger.info("出站死信补发已安排 count=%d", replayed)
             except Exception:
@@ -3005,7 +3022,8 @@ class MessageProcessor:
             # 过期的出站死信一次性批量放弃, 不占用本轮补发名额
             cutoff = time.time() - _OUTBOUND_REPLAY_TTL
             expired_rows = db.execute(
-                "SELECT id,payload FROM dead_letters WHERE replayed=0 AND created < ?",
+                "SELECT id,payload FROM dead_letters "
+                "WHERE replayed=0 AND manual=0 AND created < ?",
                 (cutoff,)).fetchall()
             for dead_id, payload in expired_rows:
                 try:
@@ -3013,12 +3031,25 @@ class MessageProcessor:
                         db.execute("UPDATE dead_letters SET replayed=1 WHERE id=?", (dead_id,))
                 except Exception:
                     pass
-            rows = db.execute("SELECT id,message_id,payload,created FROM dead_letters "
-                              "WHERE replayed=0 ORDER BY id LIMIT ?", (limit,)).fetchall()
-            for dead_id, message_id, payload, created in rows:
+            rows = db.execute("SELECT id,message_id,payload,created,error,manual FROM dead_letters "
+                              "WHERE replayed=0 AND (manual=1 OR created >= ?) "
+                              "ORDER BY created ASC LIMIT ?",
+                              (cutoff, limit)).fetchall()
+            for dead_id, message_id, payload, created, error, manual in rows:
                 data = json.loads(payload)
-                if data.get("direction") == "inbound":
+                direction = data.get("direction")
+                if direction == "inbound":
                     stored = data["message"]
+                    # 原记录可能已被 Router 实际投递（确认前失败），
+                    # 覆盖回 pending 会造成重复投递；已 sent 则只标记放弃。
+                    already_sent = db.execute(
+                        "SELECT 1 FROM inbound WHERE message_id=? AND state='sent'",
+                        (message_id,),
+                    ).fetchone()
+                    if already_sent:
+                        db.execute("UPDATE dead_letters SET replayed=1 WHERE id=?", (dead_id,))
+                        replayed += 1
+                        continue
                     session_key = self._inbound_session_key_from_stored(
                         stored, message_id
                     )
@@ -3033,23 +3064,36 @@ class MessageProcessor:
                             session_key,
                         ),
                     )
-                elif data.get("direction") == "outbound" and self._loop:
+                elif direction == "outbound" and self._loop:
+                    if error and "[not-retry-safe]" in error:
+                        logger.warning(
+                            "出站死信发送结果未知（不可安全重试），放弃自动补发 id=%s",
+                            dead_id)
+                        db.execute("UPDATE dead_letters SET replayed=1 WHERE id=?", (dead_id,))
+                        replayed += 1
+                        continue
                     age = time.time() - float(created or 0.0)
-                    if age > _OUTBOUND_REPLAY_TTL:
+                    if age > _OUTBOUND_REPLAY_TTL and not manual:
                         logger.warning("出站死信已过期 %.0fs(>%.0fs)，放弃补发 id=%s",
                                        age, _OUTBOUND_REPLAY_TTL, dead_id)
-                    else:
-                        # 原始创建时间透传给本次重放产生的任何新死信记录,
-                        # 否则补发失败会刷新时间戳导致 TTL 永不触发
-                        self._replay_orig_created = float(created or 0.0)
-                        try:
-                            asyncio.run_coroutine_threadsafe(
-                                self._handle_maibot_response(MessageBase.from_dict(data["message"])),
-                                self._loop)
-                        except RuntimeError:
-                            logger.warning("Router loop 已关闭，无法重放 outbound 死信 id=%s", dead_id)
-                            continue
+                        db.execute("UPDATE dead_letters SET replayed=1 WHERE id=?", (dead_id,))
+                        replayed += 1
+                        continue
+                    try:
+                        asyncio.run_coroutine_threadsafe(
+                            self._handle_maibot_response(
+                                MessageBase.from_dict(data["message"]),
+                                _orig_created=(None if not created else float(created)),
+                            ),
+                            self._loop)
+                    except RuntimeError:
+                        logger.warning("Router loop 已关闭，无法重放 outbound 死信 id=%s", dead_id)
+                        continue
                 else:
+                    # outbound_partial：部分内容已发送，重放会重复，只标记不悬挂。
+                    if direction == "outbound_partial":
+                        db.execute("UPDATE dead_letters SET replayed=1 WHERE id=?", (dead_id,))
+                        replayed += 1
                     continue
                 db.execute("UPDATE dead_letters SET replayed=1 WHERE id=?", (dead_id,))
                 replayed += 1

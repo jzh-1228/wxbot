@@ -8637,6 +8637,28 @@ class WeChatListener:
         )
 
     @staticmethod
+    def _require_native_title_match(hwnd, chat_name):
+        """原生快速身份核对：IsWindow + GetWindowText，微秒级，不依赖 UIA 树。
+
+        发送事务的后激活安全网必须无条件执行、不受 ``_IDENTITY_CHECK_TTL_SECONDS``
+        门控：HWND 被系统回收复用（窗口关闭后分给新窗口）时，只有这条廉价校验
+        能在粘贴回车前挡住串窗。
+        """
+        if not hwnd:
+            raise _WrongChatWindow(f"独立窗口句柄为空，拒绝发送")
+        import win32gui
+
+        if not win32gui.IsWindow(hwnd):
+            raise _WrongChatWindow(f"独立窗口句柄已失效: hwnd={hwnd}")
+        native_title = _get_window_title(hwnd)
+        if normalize_chat_name(native_title) != normalize_chat_name(chat_name):
+            raise _WrongChatWindow(
+                f"独立窗口标题不匹配（原生快速核对）: expected={chat_name!r} "
+                f"native_title={native_title!r} hwnd={hwnd}"
+            )
+        return native_title
+
+    @staticmethod
     def _activate_session_window(session):
         # The pre-activate check is throttled: if the session's title
         # was verified within ``_IDENTITY_CHECK_TTL_SECONDS``, skip the
@@ -8669,22 +8691,11 @@ class WeChatListener:
                 f"hwnd={session.hwnd} "
                 f"foreground_hwnd={_get_native_foreground_window()}"
             )
-        # The post-activate check is a true safety net: skip the
-        # expensive walk on a recently-verified session, but only when
-        # the title is otherwise believed stable. If activate silently
-        # failed (e.g. foreground tricks return success but actually
-        # left a different window in front), the next paste/submit
-        # would fail and ``_recover_session`` re-validates. The
-        # cost-saved here is the redundant UIA walk that always ran
-        # right after a successful activate.
-        now = time.monotonic()
-        if now >= session.next_identity_check_at:
-            WeChatListener._require_matching_window_title(
-                session.hwnd, session.name
-            )
-            session.next_identity_check_at = (
-                now + _IDENTITY_CHECK_TTL_SECONDS
-            )
+        # 后激活安全网：无条件执行原生快速核对（IsWindow + GetWindowText，
+        # 微秒级）。预激活校验刚刷新 TTL 会让旧代码的 UIA 后激活校验必然
+        # 跳过，而 HWND 回收复用不认 TTL——这里不做 UIA 全树遍历，只做
+        # 廉价原生核对，每次发送事务都执行。
+        WeChatListener._require_native_title_match(session.hwnd, session.name)
 
     def send(self, receiver, kind, data):
         """在目标独立聊天窗口中发送文本、图片或文件。"""

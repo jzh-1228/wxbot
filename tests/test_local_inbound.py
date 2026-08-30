@@ -119,21 +119,22 @@ def test_failed_durable_callback_sends_nack(tmp_path):
     )
     process = _WritableProcess()
 
-    with pytest.raises(RuntimeError, match="queue unavailable"):
-        listener._handle_event(
-            process,
-            {
-                "type": "event",
-                "eventId": "event-2",
-                "event": {
-                    "chatName": "元宝原宝",
-                    "sessionId": "wxid_sender",
-                    "chatType": "private",
-                    "content": "你好",
-                    "raw": {"rawid": "124"},
-                },
+    # 回调失败只 NACK 不 raise：Node 侧对 NACK 走会话级退避重试，
+    # 进程级重启会让水位回退并重启所有会话（旧行为会 raise）。
+    listener._handle_event(
+        process,
+        {
+            "type": "event",
+            "eventId": "event-2",
+            "event": {
+                "chatName": "元宝原宝",
+                "sessionId": "wxid_sender",
+                "chatType": "private",
+                "content": "你好",
+                "raw": {"rawid": "124"},
             },
-        )
+        },
+    )
 
     control = json.loads(process.stdin.getvalue())
     assert control["type"] == "nack"

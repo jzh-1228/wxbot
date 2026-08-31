@@ -5,7 +5,6 @@ import json
 import logging
 import os
 import re
-from typing import Optional
 
 # WeMai 统一管理日志；阻止底层 wx4py 在工作目录额外创建 wx4py.log。
 os.environ["WECHAT_LOG_FILE"] = os.devnull
@@ -20,7 +19,7 @@ except ImportError:
 load_dotenv()
 
 # 微信监听配置
-def _parse_list(value: Optional[str], default: list[str] = None) -> list[str]:
+def _parse_list(value: str | None, default: list[str] = None) -> list[str]:
     """解析逗号分隔的字符串为列表"""
     if not value:
         return default or []
@@ -45,7 +44,7 @@ def _parse_list(value: Optional[str], default: list[str] = None) -> list[str]:
         return result
     return list(dict.fromkeys(item.strip() for item in value.split(',') if item.strip()))
 
-def _parse_bool(value: Optional[str], default: bool = False) -> bool:
+def _parse_bool(value: str | None, default: bool = False) -> bool:
     """解析字符串为布尔值"""
     if not value:
         return default
@@ -56,7 +55,7 @@ def _parse_bool(value: Optional[str], default: bool = False) -> bool:
         return False
     raise ValueError(f"布尔配置值无效: {value!r}")
 
-def _parse_filter_list(value: Optional[str]) -> list[str]:
+def _parse_filter_list(value: str | None) -> list[str]:
     """解析会话黑白名单；支持 JSON 数组、换行或逗号分隔。"""
     if not value:
         return []

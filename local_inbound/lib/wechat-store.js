@@ -51,6 +51,17 @@ function atomicWriteJson(filePath, value) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const temporaryPath = `${filePath}.${process.pid}.tmp`;
   fs.writeFileSync(temporaryPath, `${JSON.stringify(value)}\n`, { encoding: "utf8", mode: 0o600 });
+  // 先 fsync 临时文件再 rename，避免断电/崩溃时丢最新水位导致重放。
+  try {
+    const fd = fs.openSync(temporaryPath, "r+");
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // fsync 失败不阻断保存；rename 仍是原子操作。
+  }
   fs.renameSync(temporaryPath, filePath);
 }
 
@@ -106,7 +117,9 @@ function runFfmpeg(ffmpegPath, inputPath, outputPath, timeoutMs = 15000) {
 function trustedWechatMediaUrl(value) {
   try {
     const url = new URL(String(value || ""));
-    if (!['http:', 'https:'].includes(url.protocol)) return null;
+    // 仅允许 https：明文 http 在本地网络可被篡改，配合最终 URL 校验
+    // 堵住重定向到内网/任意域的路径。
+    if (url.protocol !== "https:") return null;
     const host = url.hostname.toLowerCase();
     if (
       host === "qq.com" || host.endsWith(".qq.com") ||
@@ -241,6 +254,9 @@ class WechatStore {
     this.imageXorKey = Number(config.imageXorKey);
     this.imageAesKey = String(config.imageAesKey || "");
     this.mediaDir = path.resolve(config.mediaDir);
+    // 入站媒体中间产物统一放到 .inbound 子目录，由 Python 侧按 24 小时
+    // 保留期统一清理，避免长期运行磁盘无限增长。
+    this.inboundMediaDir = path.join(this.mediaDir, ".inbound");
     this.statePath = path.resolve(config.statePath);
     this.nativeImageAddonPath = path.resolve(config.nativeImageAddonPath || "");
     this.ffmpegPath = path.resolve(
@@ -249,6 +265,7 @@ class WechatStore {
     this.mediaWaitTimeoutMs = Math.max(1000, Number(config.mediaWaitTimeoutMs ?? 120000));
     this.maxRowsPerScan = Math.max(1, Math.min(5000, Number(config.maxRowsPerScan || 500)));
     this.databases = new Map();
+    this.mediaDatabases = new Map();
     this.tableMap = new Map();
     this.sessionMap = new Map();
     this.contactMap = new Map();
@@ -270,9 +287,11 @@ class WechatStore {
     this.sessionDb = null;
     this.sessionRowsStatement = null;
     // 消息扫描很频繁，结构元数据只在变脏或低频到期时刷新。
+    // 5 分钟长周期 + targeted 扫描的 structureDirty 即时刷新，避免每 5 秒
+    // 全量重读 session/contact 与 64 个消息库结构。
     this.structureRefreshIntervalMs = Math.max(
       1000,
-      Number(config.structureRefreshIntervalMs ?? 5000),
+      Number(config.structureRefreshIntervalMs ?? 300000),
     );
     this.structureDirty = true;
     this.lastStructureRefreshAt = 0;
@@ -283,6 +302,7 @@ class WechatStore {
     if (!/^[0-9a-f]{64}$/i.test(this.key.toString("hex"))) throw new Error("Invalid database key");
     if (typeof allowSession === "function") this.allowSession = allowSession;
     fs.mkdirSync(this.mediaDir, { recursive: true });
+    fs.mkdirSync(this.inboundMediaDir, { recursive: true });
     this.loadState();
     this.refreshMetadata();
     this.refreshMessageDatabases();
@@ -371,7 +391,8 @@ class WechatStore {
 
   scheduleStateSave() {
     if (this.stateSaveTimer) return;
-    this.stateSaveTimer = setTimeout(() => this.saveState(), 100);
+    // 10ms 防抖：ACK 后尽快落盘，收窄崩溃重放窗口。
+    this.stateSaveTimer = setTimeout(() => this.saveState(), 10);
     this.stateSaveTimer.unref();
   }
 
@@ -731,6 +752,76 @@ class WechatStore {
     return groups;
   }
 
+  sessionTables(chatId) {
+    /* 按原生会话 ID 或显示名匹配消息表（出站侧只持有显示名）。
+    返回 [tableKey, table] 数组，优先原生 ID 精确匹配。 */
+    const direct = [];
+    const byName = [];
+    for (const [key, table] of this.tableMap) {
+      if (table.sessionId === String(chatId || "")) {
+        direct.push([key, table]);
+      } else if (this.sessionDisplayName(table.sessionId) === String(chatId || "")) {
+        byName.push([key, table]);
+      }
+    }
+    return direct.length ? direct : byName;
+  }
+
+  findOutgoingReceipt(chatId, sinceMs) {
+    /* 出站回执确认：查找会话中 IsSend=1 且发送时间不早于 sinceMs 的消息行。 */
+    const sinceSeconds = Math.floor(Number(sinceMs || 0) / 1000);
+    for (const [, table] of this.sessionTables(chatId)) {
+      try {
+        const row = table.info.db
+          .prepare(
+            `SELECT create_time FROM ${quoteIdentifier(table.tableName)} ` +
+              "WHERE IsSend=1 AND create_time>=? ORDER BY local_id ASC LIMIT 1",
+          )
+          .get(sinceSeconds);
+        if (row) return integer(row.create_time, 0);
+      } catch {
+        // 单表查询失败跳过，不阻断其他表。
+      }
+    }
+    return null;
+  }
+
+  scanBackfill(sessionId, sinceMs, limit = 50) {
+    /* 停机补拉：按时间窗口读取水位之前的消息并构造事件。
+
+    与 scanNewRows 的差异：不注册水位 claim（backfill 事件 ACK 后
+    不推进水位），不带 _ack（store.confirm 对空 ack 是 no-op）。
+    */
+    const sinceSeconds = Math.floor(Number(sinceMs || 0) / 1000);
+    const maxCount = Math.max(1, Math.min(200, Number(limit) || 50));
+    const results = [];
+    for (const [tableKey, table] of this.sessionTables(sessionId)) {
+      const watermark = integer(this.claimedWatermarks[tableKey], 0);
+      let rows;
+      try {
+        rows = table.info.db
+          .prepare(
+            `SELECT * FROM ${quoteIdentifier(table.tableName)} ` +
+              "WHERE create_time>=? AND local_id<=? ORDER BY local_id ASC LIMIT ?",
+          )
+          .all(sinceSeconds, watermark, maxCount - results.length);
+      } catch {
+        continue;
+      }
+      for (const row of rows) {
+        const parsed = parseMessage(row);
+        const senderWxid = this.resolveSender(table, row, parsed);
+        if (isOutgoingMessage(row, senderWxid, this.myWxid)) continue;
+        const localId = integer(row.local_id, 0);
+        const event = this.buildEvent(table, row, parsed, senderWxid, tableKey, localId);
+        event._backfill = true;
+        results.push(event);
+        if (results.length >= maxCount) return results;
+      }
+    }
+    return results;
+  }
+
   buildEvent(table, row, parsed, senderWxid, tableKey, localId) {
     const sessionId = table.sessionId;
     const chatType = sessionId.endsWith("@chatroom") ? "group" : "private";
@@ -945,8 +1036,8 @@ class WechatStore {
   async convertWxgf(data, outputStem) {
     if (!fs.existsSync(this.ffmpegPath)) return "";
     const token = crypto.randomBytes(6).toString("hex");
-    const inputPath = path.join(this.mediaDir, `.${outputStem}.${process.pid}.${token}.wxgf`);
-    const outputPath = path.join(this.mediaDir, `${outputStem}.png`);
+    const inputPath = path.join(this.inboundMediaDir, `.${outputStem}.${process.pid}.${token}.wxgf`);
+    const outputPath = path.join(this.inboundMediaDir, `${outputStem}.png`);
     try {
       fs.writeFileSync(inputPath, data, { mode: 0o600 });
       await runFfmpeg(this.ffmpegPath, inputPath, outputPath);
@@ -985,7 +1076,7 @@ class WechatStore {
       if (isWxgfImage(result.data)) return this.convertWxgf(result.data, outputStem);
       return "";
     }
-    const outputPath = path.join(this.mediaDir, `${outputStem}.${extension}`);
+    const outputPath = path.join(this.inboundMediaDir, `${outputStem}.${extension}`);
     fs.writeFileSync(outputPath, result.data, { mode: 0o600 });
     return outputPath;
   }
@@ -1075,7 +1166,7 @@ class WechatStore {
       const data = Buffer.concat(chunks);
       const extension = detectImageExtension(data);
       if (extension === "bin") return "";
-      const outputPath = path.join(this.mediaDir, `${outputStem}.${extension}`);
+      const outputPath = path.join(this.inboundMediaDir, `${outputStem}.${extension}`);
       fs.writeFileSync(outputPath, data, { mode: 0o600 });
       return outputPath;
     } catch {
@@ -1153,10 +1244,37 @@ class WechatStore {
       .map((name) => path.join(this.messageDir, name));
   }
 
+  getMediaDatabase(databasePath) {
+    const existing = this.mediaDatabases.get(databasePath);
+    if (existing && existing.open) return existing;
+    if (existing) {
+      try {
+        existing.close();
+      } catch {
+        // 忽略关闭失败
+      }
+    }
+    const db = openEncryptedDatabase(databasePath, this.key);
+    this.mediaDatabases.set(databasePath, db);
+    return db;
+  }
+
+  closeMediaDatabases() {
+    for (const db of this.mediaDatabases.values()) {
+      try {
+        db.close();
+      } catch {
+        // 忽略关闭失败
+      }
+    }
+    this.mediaDatabases.clear();
+  }
+
   findVoiceBlob(event) {
     for (const databasePath of this.openMediaDatabases()) {
-      const db = openEncryptedDatabase(databasePath, this.key);
+      let db;
       try {
+        db = this.getMediaDatabase(databasePath);
         const byServer = event.source.serverId
           ? db.prepare("SELECT voice_data FROM VoiceInfo WHERE CAST(svr_id AS TEXT)=? LIMIT 1").get(event.source.serverId)
           : null;
@@ -1165,8 +1283,8 @@ class WechatStore {
           .prepare("SELECT voice_data FROM VoiceInfo WHERE local_id=? AND create_time=? ORDER BY rowid DESC LIMIT 1")
           .get(event.source.localId, event.timestamp);
         if (byLocal?.voice_data) return Buffer.from(byLocal.voice_data);
-      } finally {
-        db.close();
+      } catch {
+        // 单个媒体库损坏/被占用时跳过，不阻断语音消息。
       }
     }
     return null;
@@ -1178,19 +1296,24 @@ class WechatStore {
     const result = await silkWasm.decode(silk, 24000);
     if (!result?.data) return "";
     const wav = createWavBuffer(Buffer.from(result.data), 24000, 1);
-    const outputPath = path.join(this.mediaDir, `local_${event.rawid}_voice.wav`);
+    const outputPath = path.join(this.inboundMediaDir, `local_${event.rawid}_voice.wav`);
     fs.writeFileSync(outputPath, wav, { mode: 0o600 });
     return outputPath;
   }
 
   async enrichMedia(event) {
     if (event.messageType === "image") {
-      const imagePath = await this.waitForMedia(
-        () => this.decryptImage(event),
-        Math.min(this.mediaWaitTimeoutMs, 10000),
-      );
-      if (imagePath) event.content = imagePath;
-      else event.messageType = "text";
+      try {
+        const imagePath = await this.waitForMedia(
+          () => this.decryptImage(event),
+          Math.min(this.mediaWaitTimeoutMs, 10000),
+        );
+        if (imagePath) event.content = imagePath;
+        else event.messageType = "text";
+      } catch {
+        // 单条图片的 I/O 错误（磁盘满/只读）不应杀死整个入站进程。
+        event.messageType = "text";
+      }
     } else if (event.messageType === "voice") {
       try {
         const voicePath = await this.waitForMedia(
@@ -1211,11 +1334,17 @@ class WechatStore {
       if (emojiPath) event.content = emojiPath;
       else event.messageType = "text";
     } else if (event.messageType === "file") {
-      const filePath = await this.waitForMedia(
-        () => this.findDownloadedFile(event),
-        this.mediaWaitTimeoutMs,
-      );
-      if (filePath) event.content = filePath;
+      try {
+        const filePath = await this.waitForMedia(
+          () => this.findDownloadedFile(event),
+          this.mediaWaitTimeoutMs,
+        );
+        if (filePath) event.content = filePath;
+        else event.messageType = "text";
+      } catch {
+        // 文件目录读取异常时降级为文本占位，不中断整个入站。
+        event.messageType = "text";
+      }
     }
     if (Array.isArray(event.raw?.chatRecordList)) {
       await this.enrichForwardMedia(event);
@@ -1241,6 +1370,7 @@ class WechatStore {
   close() {
     this.saveState();
     for (const info of this.databases.values()) info.db.close();
+    this.closeMediaDatabases();
     if (this.hardlinkDb) this.hardlinkDb.close();
     if (this.contactDb) this.contactDb.close();
     if (this.sessionDb) this.sessionDb.close();

@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from contextlib import closing
@@ -89,12 +90,12 @@ class ConfigWebUIServerTest(TestCase):
     def _request(self, path, *, authenticated=False):
         request = urllib.request.Request(self.base_url + path)
         if authenticated:
-            self.server._sessions.add("test-session")
+            self.server._sessions["test-session"] = time.time() + 3600
             request.add_header("Cookie", "wemai_session=test-session")
         return urllib.request.urlopen(request, timeout=3)
 
     def _post_json(self, path, payload):
-        self.server._sessions.add("test-session")
+        self.server._sessions["test-session"] = time.time() + 3600
         request = urllib.request.Request(
             self.base_url + path,
             data=json.dumps(payload).encode("utf-8"),

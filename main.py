@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 
 from config import (
@@ -53,6 +53,7 @@ from config import (
 )
 from local_wechat_listener import LocalWechatListener
 from outgoing_registry import OutgoingMessageRegistry
+from runtime_store import upsert_status
 from scheduled_tasks import ScheduledTaskManager
 from voice_host_backend import OutboundUIGate, WeMaiVoiceBackend
 from wx_Listener import (
@@ -172,7 +173,7 @@ def log_exit(reason, exc=None):
     ]
     ui_status = listener.status if listener is not None else None
     details = {
-        "exit_time": datetime.now(timezone.utc).astimezone().isoformat(),
+        "exit_time": datetime.now(UTC).astimezone().isoformat(),
         "runtime_seconds": round(now - _runtime["started"], 3),
         "reason": reason,
         "threads": threads,
@@ -218,8 +219,14 @@ def log_exit(reason, exc=None):
 
 
 def _update_heartbeat(state):
-    state["heartbeat"] = time.monotonic()
-    state["heartbeat_at"] = datetime.now(timezone.utc).astimezone().isoformat()
+    """UI worker 心跳：monotonic 时间每次循环都更新（微秒级），
+    ISO 时间串只在跨秒时刷新，避免每 10ms 一次时区换算与格式化。"""
+    now = time.monotonic()
+    state["heartbeat"] = now
+    last_iso = state.get("heartbeat_iso_second")
+    if last_iso != int(now):
+        state["heartbeat_iso_second"] = int(now)
+        state["heartbeat_at"] = datetime.now(UTC).astimezone().isoformat()
 
 
 def _ui_worker_stall_reason(state, now=None):
@@ -524,7 +531,7 @@ async def main(args, *, runtime=None, stop_event=None):
              "outgoing_registry": outgoing_registry,
              "listening_targets": [],
              "heartbeat": time.monotonic(),
-             "heartbeat_at": datetime.now(timezone.utc).astimezone().isoformat(),
+             "heartbeat_at": datetime.now(UTC).astimezone().isoformat(),
              "ui_exit_reason": None, "router_warning_at": 0,
              "phase": "pending"}
     state["voice_backend"] = voice_backend
@@ -591,12 +598,53 @@ async def main(args, *, runtime=None, stop_event=None):
                 blocklist=LOCAL_INBOUND_BLOCKLIST,
                 recency_recorder=_record_recent_inbound,
                 account_profile_callback=processor.observe_account_profile,
+                event_recorder=processor.record_event,
             )
             state["inbound_listener"] = inbound_listener
             await asyncio.to_thread(
                 inbound_listener.start,
                 LOCAL_INBOUND_STARTUP_TIMEOUT_SECONDS,
             )
+            # 出站回读确认：4113 兼容后端发送后查询本地数据库验证消息已入库。
+            # 回调在 UI worker 线程同步调用，等待 sidecar 响应。
+            listener = state.get("listener")
+            if listener is not None and hasattr(listener, "receipt_check"):
+                listener.receipt_check = inbound_listener.request_outgoing_receipt
+            # 停机消息补拉：WebUI 经 control_commands 表触发。
+            processor.register_command_handler(
+                "backfill",
+                lambda payload: inbound_listener.request_backfill(
+                    str(payload.get("sessionId") or ""),
+                    float(payload.get("sinceMs") or 0),
+                    count=int(payload.get("count") or 50),
+                    timeout=30.0,
+                ),
+            )
+            # 名单热更新：paused 走内存过滤，allow/block 同步给 Node sidecar。
+            def _apply_filters(payload):
+                from runtime_filters import runtime_filters
+
+                paused = payload.get("paused")
+                allowlist = payload.get("allowlist")
+                blocklist = payload.get("blocklist")
+                runtime_filters.apply(
+                    paused=paused,
+                    allowlist=allowlist,
+                    blocklist=blocklist,
+                )
+                result = {}
+                if allowlist is not None or blocklist is not None:
+                    result = inbound_listener.update_filters(
+                        allowlist=runtime_filters.snapshot()["allowlist"],
+                        blocklist=runtime_filters.snapshot()["blocklist"],
+                    )
+                upsert_status(
+                    processor._db_path,
+                    {"filters": runtime_filters.snapshot()},
+                )
+                return result
+
+            processor.register_command_handler("update_filters", _apply_filters)
 
         logger.info("服务已就绪 mode=%s inbound_source=%s configured_chats=%s "
                     "listening_chats=%s "
@@ -623,14 +671,46 @@ async def main(args, *, runtime=None, stop_event=None):
                 error = inbound_listener.startup_error
                 log_exit("微信入站 worker 异常结束", error)
                 raise RuntimeError("微信入站 worker 异常结束") from error
-            if voice_backend is not None and not voice_backend.is_running:
-                # native 引擎无子进程, is_running 恒为 False, 不适用本监督
-                if getattr(voice_backend, "voice_engine", "") != "native":
+            if (voice_backend is not None and not voice_backend.is_running
+                    # native 引擎无子进程, is_running 恒为 False, 不适用本监督
+                    and getattr(voice_backend, "voice_engine", "") != "native"):
                     stop_event.set()
                     error = voice_backend.last_error
                     log_exit("WeMai 语音宿主异常结束", error)
                     raise RuntimeError("WeMai 语音宿主异常结束") from error
-            if processor._thread and not processor._thread.is_alive():
+            # Node sidecar 心跳 watchdog：60 秒未收到心跳按卡死处理，
+            # 重启 sidecar 而不是等入站静默中断。
+            if inbound_listener is not None and inbound_listener.is_running:
+                last_heartbeat = getattr(inbound_listener, "last_heartbeat_at", None)
+                if last_heartbeat is not None and \
+                        time.monotonic() - last_heartbeat > 60:
+                    logger.warning("本地入站 sidecar 心跳超时，重启入站进程")
+                    try:
+                        ready = await asyncio.to_thread(inbound_listener.restart, 30)
+                        if not ready:
+                            raise RuntimeError(
+                                f"入站 sidecar 重启未就绪: {inbound_listener.startup_error}"
+                            )
+                    except Exception as exc:
+                        stop_event.set()
+                        log_exit("微信入站 sidecar 重启失败", exc)
+                        raise
+                    processor.record_event("warning", "本地入站 sidecar 心跳超时，已重启")
+            # 运行时指标发布（供 WebUI 健康面板/托盘监控读取）。
+            processor.publish_metric(
+                "ui_heartbeat_age",
+                round(time.monotonic() - state.get("heartbeat", time.monotonic()), 1),
+            )
+            if inbound_listener is not None:
+                processor.publish_metric(
+                    "node_last_heartbeat_ms",
+                    int((time.monotonic() - (getattr(inbound_listener, "last_heartbeat_at", None) or time.monotonic())) * 1000),
+                )
+            processor.publish_metric(
+                "voice_running",
+                bool(voice_backend is not None and voice_backend.is_running),
+            )
+            if not processor.router_thread_alive():
                 stop_event.set()
                 log_exit("主循环检测到 Router worker 异常结束", processor.startup_error)
                 raise RuntimeError("Router worker 异常结束") from processor.startup_error
@@ -643,9 +723,7 @@ async def main(args, *, runtime=None, stop_event=None):
                     reason = "WeMai 消息监听处理器已停止运行"
                     log_exit(reason)
                     raise RuntimeError(reason)
-            router_connected = bool(
-                getattr(processor, "_router_connected", False)
-            )
+            router_connected = processor.router_connected()
             if (not router_connected
                     and time.monotonic() - state["router_warning_at"] >= 30):
                 state["router_warning_at"] = time.monotonic()

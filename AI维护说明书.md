@@ -250,3 +250,106 @@ WeMai 的本地数据库读取、消息字段和媒体映射参考并改造自 W
 - 结构特征只生成候选，最终密钥必须通过 SQLCipher4 HMAC 和 Node只读查询双重验证。
 - 密钥只经本机一次性命名管道返回并通过 DPAPI保存；命令行、临时文件、日志、API响应和页面不得包含密钥。
 - 已有有效凭据时禁止运行助手或弹 UAC；失败时保留手工配置入口。
+
+## 11. 2026-08-30 修复与功能扩展记录
+
+### 11.1 出站死信链路修复（wx_Processor.py）
+
+- **created 透传去竞态**：删除 `_replay_orig_created` 实例属性（多行重放时协程并发读会串线），
+  改为 `_handle_maibot_response(message, _orig_created)` 参数按行传递；补发失败的新死信
+  沿用原始失败时间，TTL（`WEMAI_OUTBOUND_REPLAY_TTL`）判断不再被刷新绕过。
+- **retry_safe 持久化**：`_store_dead_letter` 对 `retry_safe=False`（已开始发送、结果未知）的
+  异常在 error 列加 `[not-retry-safe]` 前缀；`replay_dead_letters` 读取并跳过这类死信
+  （标记 replayed=1 防每轮重复检查），杜绝自动补发造成重复消息。
+- **outbound_partial 不再悬挂**：部分投递死信既不重发也不标记的悬挂行为已修复
+  （标记 replayed=1）。
+- **inbound 重放防重复**：重放前检查原记录是否已 `sent`，已投递则只标记放弃。
+- **manual 手动重发**：`dead_letters` 新增 `manual` 列（幂等迁移），WebUI 手动重发置
+  `manual=1`，该行不受 TTL 自动放弃影响；重放条件 `manual=1 OR created>=now-TTL`。
+- 补发每轮限额 20→50，按 created 升序优先处理；`dead_letters(replayed,manual,created)` 索引；
+  GC 改 `_run_blocking` 异步执行。
+- 多段消息 partial_delivery 泛化：`seglist` 已有成功段时抛 `PartialDeliveryError`，
+  图片/文本/文件与语音同语义，补发跳过。
+
+### 11.2 桥接协议修复（local_wechat_listener.py + local-inbound.js）
+
+- **NACK 不 raise**：单条消息处理失败只 NACK 交回 sidecar 会话级退避重试（1s→30s），
+  不再杀掉进程重启（旧行为会导致"重启→水位回退→重投→再重启"的 1 秒循环风暴）。
+- **ACK 超时改会话内重试**：waitForAck 30s 超时抛 `InboundRejectedError` 而非 fatal 退出；
+  重复投递由 Python 侧按 message_id 幂等吸收。
+- **重启退避存活复位**：sidecar 存活满 5 分钟才把退避间隔复位为 1s。
+- **心跳 watchdog**：Python 侧记录 `last_heartbeat_at`，main 主循环 60s 无心跳自动
+  `inbound_listener.restart()`（内部停止事件与共享 stop_event 隔离，restart 不再 clear 主事件）。
+- Node 心跳/WAL：水位落盘 10ms 防抖 + fsync 后再 rename；元数据刷新周期 5000→300000ms；
+  media_*.db 长期连接复用；image/file 媒体分支补 try/catch 降级（单条 I/O 错误不再杀进程）。
+
+### 11.3 微信 UI 后端修复（wx_Listener.py + wx_Listener_4113.py）
+
+- **4113 文件对话框安全**：`_wait_file_dialog` 按微信进程 PID 过滤 + 拒绝警示/确认类标题
+  （错误/警告/删除等），IDOK 前回读 Edit 内容验证等于期望路径。
+- **UIA 串窗防护**：`_activate_session_window` 后激活安全网改为无条件原生快速核对
+  （IsWindow + GetWindowText，微秒级），不再被预激活 TTL 跳过。
+- **4113 置顶恢复**：`_force_foreground` 拿到前台后立即 NOTOPMOST 撤销，不再永久置顶。
+- **4113 多开钉 PID**：主窗口重绑（托盘恢复/重新拉起）用原窗口 PID 过滤。
+- **4113 窗口来源跟踪**：`_sessions[name]=(hwnd, opened_by_bot)`，close/TTL 换新只关闭
+  机器人打开的窗口，用户手动打开的保留。
+- **剪贴板保护**：UIA 自动下载图片路径先暂存剪贴板（文本/文件列表）完成后恢复；
+  `_clear_chat_input` 发现用户草稿非空拒绝清空（跳过发送）；4113 SetClipboardData 失败
+  释放句柄、GetDIBits 失败拒绝入剪贴板（防全黑图）。
+
+### 11.4 WebUI/安全修复（config_webui.py + wechat_key_bootstrap.py）
+
+- 会话管理：7 天过期 + 定期清理 + 64 上限 + `/logout` + 改密清空 + cookie Max-Age。
+- acquire 前置检查：已有有效凭据返回 409，不再反复弹 UAC。
+- Content-Length 统一校验（负数拒绝）；`/login` 的 int() 入 try。
+- DNS rebinding：无密码时校验 Host 必须为 127.0.0.1/localhost/::1。
+- do_GET 异常兜底；supervisor 对 WebUI 启动失败（端口占用）降级为配置模式不崩溃。
+- 凭据写锁：手工保存与自动获取串行化；密钥获取 20s watchdog 超时（线程化避免请求线程
+  被 UAC 弹窗挂起）；提权 account.id 字符集白名单。
+- 登录失败计数 + 60s 锁定；`clearPassword` 显式清除密码开关。
+
+### 11.5 扩展功能
+
+- **出站发送确认**：Node 新增 `query_outgoing_receipt`（查 `IsSend=1 AND create_time>=since`，
+  按原生 ID 或显示名匹配）；Python 桥 `request_outgoing_receipt()`（stdout `type:"response"`
+  分发）；4113 send 后回读确认（5s 超时=结果未知，绝不重试），日志标注 found/matched。
+- **运行时三表**（`wemai_id_map.sqlite3` 内，跨进程 WAL 读写）：
+  - `control_commands`：WebUI→核心进程命令队列（backfill/update_filters），核心进程
+    `_health_monitor` 每 15s 认领执行，`register_command_handler` 注册。
+  - `runtime_events`：核心进程写关键事件（出站失败/sidecar 重启/死信补发失败），
+    监督器轮询弹托盘气泡（1 条/分钟节流）。
+  - `runtime_status`：核心进程每 30s upsert 指标（router/inbound/dead_letters/media/
+    ui_heartbeat_age/node_last_heartbeat_ms/voice_running/uptime/filters），WebUI 读取。
+- **健康面板 + 死信管理**（WebUI）：状态卡片（进程/队列/死信/媒体/心跳/语音）、死信列表
+  勾选重发/放弃、命令历史。
+- **停机消息补拉**：Node `backfill_messages` 按时间窗口重放指定会话历史（复用 deliverEvent
+  管线，事件 ACK 不推进水位，`_backfill=true` 标记）；WebUI 表单（会话+小时+条数）经
+  control_commands 触发。
+- **会话级暂停 + 名单热更新**：`runtime_filters.py` 内存过滤（paused 入站 ACK 丢弃、
+  出站投递前拦截）；allow/block 热同步到 Node（`update_filter` 命令）并写 .env 持久化。
+- **媒体清理**：Node 入站中间产物（wxgf/png/wav）统一输出到 `WeMai媒体/.inbound/`，
+  Python GC 按 24 小时清理。
+- **诊断向导**：`/api/diagnose` 一键检查（凭据/数据库密钥/Node+FFmpeg/微信窗口/MaiBot
+  连通/媒体目录/语音宿主），失败项附修复提示，不泄露密钥。
+- **系统托盘**（`tray.py`，监督器持有）：右键菜单（打开 WebUI/重启核心/完全退出/仅退出
+  托盘）+ 关键事件气泡通知。
+
+### 11.6 P2 优化
+
+- main.py 心跳 ISO 时间按秒更新（原每 10ms 时区换算+格式化）。
+- `_run_blocking` 兜底轮询改递增间隔（1ms→10ms→100ms），长任务不再空唤醒事件循环数万次。
+- `_run_id_map_gc` 同步裁剪内存 `_id_to_name`；头像下载复用 `_AUX_EXECUTOR` 限流。
+- 私有属性访问改公开 API（`router_thread_alive()` / `router_connected()`）。
+- 媒体下载白名单仅 https；死代码清理（BOOL_KEYS/wechat_pids 等）；FILE_MAX_BYTES 错误
+  消息单位修正；dependency_check 改主版本匹配。
+
+### 11.7 测试
+
+新增：`test_dead_letters.py`（TTL 透传/retry_safe/manual/partial/inbound 去重）、
+`test_sidecar_requests.py`（响应分发/超时/失败）、`test_runtime_store.py`（三表 CRUD）、
+`test_filters.py`（暂停语义）、`test_media_degrade.py`（语音超限降级）。
+一键运行：`scripts\run_tests.ps1`（pytest + node --test）。
+
+> 已知遗留：`wx_Listener.py`/`scheduled_tasks.py` 存在历史 lint 债（E402/SIM105 等约 84 项），
+> 与本次改动无关，后续可单独清理；`sqlite connect` 复用与 XML 解析器替换因回归风险
+> 未纳入本次改动，见 §11.6 记录。

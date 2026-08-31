@@ -6,14 +6,18 @@ sidecar 输出标准化 JSON 行；本模块把它转换为 WeMai 的 ``_Inbound
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import queue
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from local_inbound_credentials import load_credentials
+from runtime_filters import runtime_filters
 from unicode_utils import sanitize_unicode
 from wx_Listener import _InboundEvent
 
@@ -41,6 +45,7 @@ class LocalWechatListener:
         blocklist=(),
         recency_recorder=None,
         account_profile_callback=None,
+        event_recorder=None,
     ):
         self.callback = callback
         self.stop_event = stop_event
@@ -57,6 +62,7 @@ class LocalWechatListener:
         self.blocklist = list(blocklist or ())
         self.recency_recorder = recency_recorder
         self.account_profile_callback = account_profile_callback
+        self.event_recorder = event_recorder
         self.ready_event = threading.Event()
         self.startup_error = None
         self.running = False
@@ -64,6 +70,12 @@ class LocalWechatListener:
         self._process = None
         self._process_lock = threading.RLock()
         self._stdin_lock = threading.Lock()
+        # 内部停止标志：restart 需要先停再启，不能触碰外部分享的 stop_event。
+        self._stop_internal = threading.Event()
+        # sidecar 请求-响应：requestId -> 结果队列（receipt/backfill 等）。
+        self._responses_lock = threading.Lock()
+        self._pending_responses = {}
+        self.last_heartbeat_at = None
 
     @property
     def thread(self):
@@ -79,6 +91,7 @@ class LocalWechatListener:
         self.ready_event.clear()
         self.startup_error = None
         self.running = True
+        self._stop_internal.clear()
         self._thread = threading.Thread(
             target=self._run_forever,
             name="local-wechat-inbound",
@@ -93,7 +106,7 @@ class LocalWechatListener:
             raise RuntimeError("本地微信数据库入站启动失败") from self.startup_error
 
     def close(self, timeout=10):
-        self.stop_event.set()
+        self._stop_internal.set()
         self.running = False
         with self._process_lock:
             process = self._process
@@ -109,6 +122,23 @@ class LocalWechatListener:
                     process.kill()
         if self._thread and self._thread is not threading.current_thread():
             self._thread.join(timeout)
+
+    def restart(self, timeout=30):
+        """心跳 watchdog 或外部修复时重启 sidecar；返回是否就绪。"""
+        self.close(timeout=5)
+        if self.stop_event.is_set():
+            return False
+        self.ready_event.clear()
+        self.startup_error = None
+        self.running = True
+        self._stop_internal.clear()
+        self._thread = threading.Thread(
+            target=self._run_forever,
+            name="local-wechat-inbound",
+            daemon=True,
+        )
+        self._thread.start()
+        return self.ready_event.wait(timeout)
 
     def _sidecar_config(self):
         credentials = load_credentials(self.credentials_file)
@@ -155,7 +185,8 @@ class LocalWechatListener:
     def _run_forever(self):
         restart_delay = 1.0
         try:
-            while self.running and not self.stop_event.is_set():
+            while self.running and not self._stop_internal.is_set() \
+                    and not self.stop_event.is_set():
                 process = None
                 became_ready = False
                 ready_at = None
@@ -163,14 +194,17 @@ class LocalWechatListener:
                     process = self._spawn()
                     ready_at = time.monotonic()
                     became_ready = self._consume_stdout(process)
-                    if self.stop_event.is_set() or not self.running:
+                    if self.stop_event.is_set() or not self.running \
+                            or self._stop_internal.is_set():
                         break
                     code = process.poll()
                     raise RuntimeError(f"本地入站 sidecar 异常退出，退出码 {code}")
                 except Exception as exc:
                     self.startup_error = exc
-                    if self.stop_event.is_set() or not self.running:
+                    if self.stop_event.is_set() or not self.running \
+                            or self._stop_internal.is_set():
                         break
+                    self._record_sidecar_restart(exc)
                     logger.warning(
                         "本地微信数据库入站中断，将在 %.1f 秒后重启: %s",
                         restart_delay,
@@ -198,6 +232,13 @@ class LocalWechatListener:
         finally:
             self.running = False
             self.ready_event.set()
+
+    def _record_sidecar_restart(self, exc):
+        recorder = self.event_recorder
+        if recorder is None:
+            return
+        with contextlib.suppress(Exception):
+            recorder("warning", f"本地入站 sidecar 中断重启: {str(exc)[:200]}")
 
     def _consume_stdout(self, process):
         became_ready = False
@@ -237,13 +278,93 @@ class LocalWechatListener:
             elif kind == "fatal":
                 raise RuntimeError(str(message.get("error") or "本地入站 sidecar 致命错误"))
             elif kind == "heartbeat":
+                self.last_heartbeat_at = time.monotonic()
                 logger.debug(
                     "本地入站心跳 workers=%s pending_sessions=%s filtered=%s",
                     message.get("activeWorkers"),
                     message.get("pendingSessions"),
                     message.get("filteredEvents", 0),
                 )
+            elif kind == "response":
+                self._handle_response(message)
         return became_ready
+
+    def _handle_response(self, message):
+        request_id = str(message.get("requestId") or "")
+        with self._responses_lock:
+            result_queue = self._pending_responses.get(request_id)
+        if result_queue is None:
+            logger.debug("忽略未知请求响应 request_id=%s", request_id)
+            return
+        with contextlib.suppress(queue.Full):
+            result_queue.put_nowait(message)
+
+    def _request_sidecar(self, action, payload, timeout=10.0):
+        """向 sidecar 发起请求并等待响应；超时抛 TimeoutError。"""
+        if not self.is_running:
+            raise RuntimeError("本地入站 sidecar 未运行")
+        request_id = uuid.uuid4().hex
+        result_queue = queue.Queue(maxsize=1)
+        with self._responses_lock:
+            self._pending_responses[request_id] = result_queue
+        try:
+            self._send_control({
+                "type": action,
+                "requestId": request_id,
+                **payload,
+            })
+            try:
+                response = result_queue.get(timeout=float(timeout))
+            except queue.Empty as exc:
+                raise TimeoutError(
+                    f"sidecar 命令 {action} 在 {float(timeout):g} 秒内未响应"
+                ) from exc
+            if not response.get("ok"):
+                raise RuntimeError(
+                    str(response.get("error") or f"sidecar 命令 {action} 失败")
+                )
+            return response
+        finally:
+            with self._responses_lock:
+                self._pending_responses.pop(request_id, None)
+
+    def request_outgoing_receipt(self, chat_id, since_ms, timeout=5.0):
+        """出站回执确认：查询 sidecar 数据库是否存在 IsSend=1 的新消息。
+
+        返回 (found, matched_create_time)；超时或失败时抛异常，调用方按
+        "结果未知"处理（绝不重试）。
+        """
+        response = self._request_sidecar(
+            "query_outgoing_receipt",
+            {"chatId": str(chat_id or ""), "sinceMs": int(since_ms or 0)},
+            timeout=timeout,
+        )
+        return bool(response.get("found")), response.get("matchedCreateTime")
+
+    def request_backfill(self, session_id, since_ms, count=50, timeout=30.0):
+        """停机消息补拉：让 sidecar 按时间窗口重放指定会话的历史消息。
+
+        返回实际分发的事件数（被过滤的不计入）。
+        """
+        response = self._request_sidecar(
+            "backfill_messages",
+            {"sessionId": str(session_id or ""), "sinceMs": int(since_ms or 0),
+             "count": int(count or 50)},
+            timeout=timeout,
+        )
+        return int(response.get("dispatched") or 0)
+
+    def update_filters(self, allowlist=(), blocklist=(), timeout=10.0):
+        """热更新 sidecar 的入站名单（allowlist/blocklist），无需重启。"""
+        response = self._request_sidecar(
+            "update_filter",
+            {"allowlist": list(allowlist or ()), "blocklist": list(blocklist or ())},
+            timeout=timeout,
+        )
+        return {
+            "allowlistEntries": int(response.get("allowlistEntries") or 0),
+            "blocklistEntries": int(response.get("blocklistEntries") or 0),
+        }
 
     def _handle_account_profile(self, profile):
         if not isinstance(profile, dict):
@@ -295,6 +416,19 @@ class LocalWechatListener:
             recorder = self.recency_recorder
             if recorder is not None:
                 recorder(event.group, event.session_id, event.chat_type)
+            # 运行时暂停：命中则确认并跳过（不阻塞水位、不交给 MaiBot）。
+            if runtime_filters.should_filter_inbound(
+                event.group, event.session_id, event.chat_type
+            ):
+                logger.info(
+                    "会话已被运行时暂停，确认并跳过 chat=%s session=%s",
+                    event.group,
+                    event.session_id,
+                )
+                self._send_control(
+                    {"type": "ack", "eventId": event_id}, process=process
+                )
+                return
             result = self.callback(event)
             if isinstance(result, dict) and not result.get("success"):
                 raise RuntimeError(result.get("error") or "入站消息持久化失败")

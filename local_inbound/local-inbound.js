@@ -274,7 +274,7 @@ async function configure(config) {
   pollTimer.unref();
   fallbackScanTimer = setInterval(
     () => scheduleScan(0, { trigger: "fallback-full" }),
-    Math.max(5000, Number(config.structureRefreshIntervalMs || 5000)),
+    Math.max(5000, Number(config.structureRefreshIntervalMs || 300000)),
   );
   fallbackScanTimer.unref();
   heartbeatTimer = setInterval(() => {
@@ -335,10 +335,99 @@ input.on("line", (line) => {
     pending.resolve({ ok: message.type === "ack", error: String(message.error || "") });
   } else if (message?.type === "scan") {
     scheduleScan(0, { trigger: "control" });
+  } else if (message?.type === "query_outgoing_receipt") {
+    void handleReceiptQuery(message);
+  } else if (message?.type === "backfill_messages") {
+    void handleBackfill(message);
+  } else if (message?.type === "update_filter") {
+    void handleUpdateFilter(message);
   } else if (message?.type === "stop") {
     void shutdown(0);
   }
 });
+
+async function handleUpdateFilter(message) {
+  const requestId = String(message.requestId || "");
+  try {
+    if (Array.isArray(message.allowlist)) {
+      inboundFilter.setAllowlist(message.allowlist);
+    }
+    if (Array.isArray(message.blocklist)) {
+      inboundFilter.setBlocklist(message.blocklist);
+    }
+    await emit({
+      type: "response",
+      requestId,
+      ok: true,
+      allowlistEntries: inboundFilter.allowlist.size,
+      blocklistEntries: inboundFilter.blocklist.size,
+    });
+  } catch (error) {
+    await emit({
+      type: "response",
+      requestId,
+      ok: false,
+      error: safeError(error),
+    }).catch(() => {});
+  }
+}
+
+async function handleReceiptQuery(message) {
+  const requestId = String(message.requestId || "");
+  const chatId = String(message.chatId || "");
+  const sinceMs = Number(message.sinceMs || 0);
+  try {
+    const matched = store.findOutgoingReceipt(chatId, sinceMs);
+    await emit({
+      type: "response",
+      requestId,
+      ok: true,
+      found: matched !== null,
+      matchedCreateTime: matched,
+    });
+  } catch (error) {
+    await emit({
+      type: "response",
+      requestId,
+      ok: false,
+      error: safeError(error),
+    }).catch(() => {});
+  }
+}
+
+async function handleBackfill(message) {
+  const requestId = String(message.requestId || "");
+  const sessionId = String(message.sessionId || "");
+  const sinceMs = Number(message.sinceMs || 0);
+  const count = Number(message.count || 50);
+  try {
+    const events = store.scanBackfill(sessionId, sinceMs, count);
+    const queue = pendingBySession.get(sessionId) || [];
+    for (const event of events) {
+      if (inboundFilter.allows(event)) {
+        queue.push(event);
+      } else {
+        filteredEvents += 1;
+      }
+    }
+    if (queue.length) pendingBySession.set(sessionId, queue);
+    runNextSessions();
+    await emit({
+      type: "response",
+      requestId,
+      ok: true,
+      dispatched: events.length,
+      filtered: events.length - queue.length,
+    });
+  } catch (error) {
+    await emit({
+      type: "response",
+      requestId,
+      ok: false,
+      error: safeError(error),
+    }).catch(() => {});
+  }
+}
 
 async function shutdown(exitCode = 0) {
   if (stopping) return;

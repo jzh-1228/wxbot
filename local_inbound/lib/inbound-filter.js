@@ -44,6 +44,14 @@ class InboundFilter {
     if (this.matches(this.blocklist, keys)) return false;
     return this.allowlist.size === 0 || this.matches(this.allowlist, keys);
   }
+
+  setAllowlist(values) {
+    this.allowlist = normalizeEntries(values);
+  }
+
+  setBlocklist(values) {
+    this.blocklist = normalizeEntries(values);
+  }
 }
 
 module.exports = { DEFAULT_BLOCKLIST, InboundFilter, normalizeEntries };

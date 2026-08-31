@@ -6,6 +6,7 @@ wx4py 的通用选择器只作为旧版本兼容回退。
 """
 
 import contextlib
+import ctypes
 import logging
 import math
 import ntpath
@@ -16,12 +17,10 @@ import shutil
 import tempfile
 import threading
 import time
-import ctypes
 import uuid
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
-from typing import Optional
 
 from chat_name_utils import chat_names_equal, normalize_chat_name
 from config import (
@@ -3101,6 +3100,53 @@ def _invoke_preview_action(toolbar, process_id, action_names, timeout):
     _click_uia_control(menu_item)
 
 
+def _snapshot_clipboard():
+    """暂存剪贴板的文本与文件路径，供后台媒体处理完成后恢复。
+
+    只暂存常用格式（文本/文件列表）；位图等格式暂存失败时跳过恢复。
+    """
+    saved = {}
+    try:
+        import win32clipboard
+
+        win32clipboard.OpenClipboard()
+        try:
+            if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_UNICODETEXT):
+                saved["text"] = win32clipboard.GetClipboardData(
+                    win32clipboard.CF_UNICODETEXT
+                )
+            if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_HDROP):
+                saved["files"] = win32clipboard.GetClipboardData(
+                    win32clipboard.CF_HDROP
+                )
+        finally:
+            win32clipboard.CloseClipboard()
+    except Exception:
+        logger.debug("剪贴板暂存失败，恢复将跳过", exc_info=True)
+    return saved
+
+
+def _restore_clipboard(saved):
+    if not saved:
+        return
+    try:
+        import win32clipboard
+
+        win32clipboard.OpenClipboard()
+        try:
+            win32clipboard.EmptyClipboard()
+            if "text" in saved:
+                win32clipboard.SetClipboardData(
+                    win32clipboard.CF_UNICODETEXT, saved["text"]
+                )
+            if "files" in saved:
+                win32clipboard.SetClipboardData(win32clipboard.CF_HDROP, saved["files"])
+        finally:
+            win32clipboard.CloseClipboard()
+    except Exception:
+        logger.debug("剪贴板恢复失败（用户内容可能已被覆盖）", exc_info=True)
+
+
 def _copy_image_from_preview(toolbar, process_id, timeout):
     with _CLIPBOARD_LOCK:
         return _copy_image_from_preview_unlocked(toolbar, process_id, timeout)
@@ -3108,6 +3154,7 @@ def _copy_image_from_preview(toolbar, process_id, timeout):
 
 def _copy_image_from_preview_unlocked(toolbar, process_id, timeout):
     deadline = time.monotonic() + max(float(timeout), 0.1)
+    saved_clipboard = _snapshot_clipboard()
     _set_clipboard_text("")
     last_error = None
     try:
@@ -3141,9 +3188,8 @@ def _copy_image_from_preview_unlocked(toolbar, process_id, timeout):
             last_error = RuntimeError("微信未把图片文件写入剪贴板")
         raise TimeoutError(f"复制微信图片超时: {last_error}")
     finally:
-        # This fallback owns its clipboard mutation.  The primary Save flow
-        # never touches the user's clipboard.
-        _set_clipboard_text("")
+        # 恢复用户剪贴板内容，避免后台下载图片静默销毁用户复制的数据。
+        _restore_clipboard(saved_clipboard)
 
 
 def _is_save_dialog_title(value):
@@ -3566,6 +3612,14 @@ def _activate_chat_input(edit):
 
 
 def _clear_chat_input(edit):
+    # 草稿保护：用户正在输入的未发送内容不能被 bot 静默顶掉。
+    readable, value = _read_input_value(edit)
+    if readable and value and value.replace("\ufffc", "").strip():
+        logger.warning(
+            "聊天输入框存在用户未发送内容，拒绝清空（跳过本次发送）value=%r",
+            value[:100],
+        )
+        return False
     if not _activate_chat_input(edit):
         return False
     try:
@@ -4323,11 +4377,11 @@ class UIWorkerStatus:
     """
 
     command_active: bool = False
-    command_started: Optional[float] = None
+    command_started: float | None = None
     recovery_active: bool = False
-    recovery_started: Optional[float] = None
+    recovery_started: float | None = None
     media_active: bool = False
-    media_started: Optional[float] = None
+    media_started: float | None = None
     reconnecting: bool = False
     connected: bool = False
     listening_target_names: tuple = ()
@@ -8645,7 +8699,7 @@ class WeChatListener:
         能在粘贴回车前挡住串窗。
         """
         if not hwnd:
-            raise _WrongChatWindow(f"独立窗口句柄为空，拒绝发送")
+            raise _WrongChatWindow("独立窗口句柄为空，拒绝发送")
         import win32gui
 
         if not win32gui.IsWindow(hwnd):

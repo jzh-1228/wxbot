@@ -12,11 +12,15 @@ from pathlib import Path
 
 from config_webui import ConfigWebUIServer, read_env_file
 from local_inbound_credentials import CredentialError, load_credentials
+from runtime_store import read_events as read_runtime_events
+from tray import WeMaiTray
 from wechat_key_bootstrap import WechatKeyBootstrap
 
 ROOT = Path(__file__).resolve().parent
 ENV_PATH = ROOT / ".env"
 RELOAD_REQUESTED = 75
+# 托盘事件轮询间隔与起始事件游标。
+_TRAY_EVENT_POLL_SECONDS = 5.0
 
 
 def format_uptime(seconds: int | float) -> str:
@@ -76,6 +80,40 @@ class Supervisor:
             conversation_helper_path=ROOT / "local_inbound" / "list-conversations.js",
             wechat_key_bootstrap=key_bootstrap,
         )
+        # 系统托盘：菜单（打开 WebUI/重启核心/完全退出）+ 事件气泡通知。
+        self.tray = WeMaiTray(
+            on_open=self._open_webui,
+            on_restart=self.restart_requested.set,
+            on_shutdown=self.shutdown_from_webui,
+        )
+        self._tray_last_event_id = 0
+
+    def _open_webui(self) -> None:
+        try:
+            import webbrowser
+
+            webbrowser.open(self.webui.url)
+        except Exception:
+            print("[WeMai] 打开 WebUI 浏览器失败，请手动访问 "
+                  f"{self.webui.url}", flush=True)
+
+    def _poll_tray_events(self) -> None:
+        """轮询核心进程写入的运行时事件并弹托盘气泡（节流在 tray 内）。"""
+        try:
+            events = read_runtime_events(
+                ROOT / "wemai_id_map.sqlite3",
+                after_id=self._tray_last_event_id,
+                limit=10,
+            )
+            for event in events:
+                self._tray_last_event_id = max(self._tray_last_event_id, event["id"])
+                if event["level"] in {"warning", "error", "critical"}:
+                    self.tray.notify(
+                        "WeMai 提醒",
+                        f"{event['message'][:200]}",
+                    )
+        except Exception:
+            pass
 
     def status(self) -> dict:
         if self.control_error:
@@ -209,7 +247,30 @@ class Supervisor:
 
     def run(self) -> int:
         self._install_signal_handlers()
-        self.webui.start()
+        self.tray.start()
+        try:
+            self.webui.start()
+        except OSError as exc:
+            # 端口占用等启动失败不能拖垮监督器：报错后保持配置模式等待用户处理。
+            print(
+                f"[WeMai] WebUI 启动失败（{exc}），请检查端口占用后重启；"
+                "核心消息服务将不会启动。",
+                flush=True,
+            )
+            self.control_error = f"WebUI 启动失败：{exc}"
+            self.desired_running = False
+            try:
+                while not self.stop_requested.wait(0.5):
+                    if self.interrupt_requested.is_set():
+                        self.interrupt_requested.clear()
+                        if self._confirm_console_stop():
+                            self.stop_requested.set()
+                            break
+                    self._poll_tray_events()
+            finally:
+                self.webui.close()
+                self.tray.stop()
+            return 1
         print(f"[WeMai] WebUI 访问地址：{self.webui.url}", flush=True)
         if self.desired_running:
             self.start_child()
@@ -220,6 +281,7 @@ class Supervisor:
                     if self._confirm_console_stop():
                         self.stop_requested.set()
                         break
+                self._poll_tray_events()
                 if self.restart_requested.is_set():
                     print("[WeMai] 收到 WebUI 重启请求，正在重新加载全部配置……", flush=True)
                     return RELOAD_REQUESTED
@@ -252,6 +314,7 @@ class Supervisor:
         finally:
             self.stop_child()
             self.webui.close()
+            self.tray.stop()
         return 0
 
 

@@ -531,7 +531,7 @@ class ScheduledTaskManager:
                 self.config_path,
             )
         try:
-            with open(self.config_path, "r", encoding="utf-8") as stream:
+            with open(self.config_path, encoding="utf-8") as stream:
                 payload = json.load(stream)
         except (OSError, json.JSONDecodeError):
             logger.error("定时任务配置读取失败 config=%s", self.config_path, exc_info=True)
@@ -542,7 +542,7 @@ class ScheduledTaskManager:
 
     def _load_state(self):
         try:
-            with open(self.state_path, "r", encoding="utf-8") as stream:
+            with open(self.state_path, encoding="utf-8") as stream:
                 state = json.load(stream)
             return state if isinstance(state, dict) else {}
         except (OSError, json.JSONDecodeError):

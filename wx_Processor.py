@@ -54,7 +54,6 @@ from config import (
     IMAGE_GC_INTERVAL_SECONDS,
     IMAGE_PERSISTED_PREFIX,
     IMAGE_PERSISTED_RETENTION_SECONDS,
-    IMAGE_RECOGNITION_ENABLED,
     IMAGE_SAVE_DIR,
     IMAGE_TEMP_PREFIX,
     IMAGE_TEMP_RETENTION_SECONDS,
@@ -69,6 +68,15 @@ from config import (
     SEND_QUEUE_SIZE,
     VOICE_COMMAND_TIMEOUT_SECONDS,
     WEMAI_BOT_NICKNAME,
+)
+from runtime_filters import runtime_filters
+from runtime_store import (
+    claim_commands,
+    finish_command,
+    upsert_status,
+)
+from runtime_store import (
+    record_event as store_record_event,
 )
 from sender_identity_aliases import SenderIdentityAliasStore
 from unicode_utils import sanitize_unicode
@@ -246,6 +254,17 @@ class PartialVoiceDeliveryError(RuntimeError):
         self.cause = cause
 
 
+class PartialDeliveryError(RuntimeError):
+    """多段消息已有部分内容成功投递，整体重放会重复发送已送达的段。"""
+
+    retry_safe = False
+    partial_delivery = True
+
+    def __init__(self, cause):
+        super().__init__(f"消息部分内容已成功投递，整体不可自动重放：{cause}")
+        self.cause = cause
+
+
 class MessageProcessor:
     """MaiBot Router 双向转换、可靠入站队列和按接收方出站调度器。
 
@@ -291,12 +310,38 @@ class MessageProcessor:
         self._init_storage()
         self._load_id_map()
         self._sender_aliases = SenderIdentityAliasStore(self._db_path)
+        # 运行时指标与跨进程控制命令（WebUI -> 核心进程）。
+        self._started_at = time.monotonic()
+        self._runtime_metrics = {}
+        self._runtime_metrics_lock = threading.Lock()
+        self._command_handlers = {}
 
         route = RouteConfig(route_config={
             platform: TargetConfig(url=MAIBOT_API_URL, token=None)
         })
         self.router = Router(route)
         self.router.register_class_handler(self._handle_maibot_response)
+
+    def publish_metric(self, key, value):
+        """发布运行时指标（main 主循环调用），随健康周期落库供 WebUI 读取。"""
+        with self._runtime_metrics_lock:
+            self._runtime_metrics[key] = value
+
+    def router_thread_alive(self) -> bool:
+        """Router 工作线程是否存活（供主循环健康检查，避免直访私有属性）。"""
+        return self._thread is not None and self._thread.is_alive()
+
+    def router_connected(self) -> bool:
+        """Router WebSocket 是否已连接。"""
+        return bool(self._router_connected)
+
+    def register_command_handler(self, command, handler):
+        """注册 control_commands 处理函数；handler(payload) 同步或异步均可。"""
+        self._command_handlers[command] = handler
+
+    def record_event(self, level, message):
+        """写入跨进程运行时事件（供监督器/托盘通知）。"""
+        store_record_event(self._db_path, level, message)
 
     def set_ui_submit(self, submit):
         self.ui_submit = submit
@@ -456,6 +501,8 @@ class MessageProcessor:
         failures = 0
         last_gc_at = 0.0
         last_id_map_gc_at = 0.0
+        last_status_at = 0.0
+        last_command_poll_at = 0.0
         while not self._stop_requested.is_set():
             await asyncio.sleep(5)
             try:
@@ -468,6 +515,22 @@ class MessageProcessor:
             failures = 0 if connected else failures + 1
             if failures >= 3 and (failures == 3 or failures % 12 == 0):
                 logger.warning("Router 连接健康检查连续失败 count=%d；等待后台重连", failures)
+
+            now = time.monotonic()
+            # 运行时指标：每 30 秒落库，供 WebUI 健康面板与诊断页读取。
+            if now - last_status_at >= 30:
+                last_status_at = now
+                try:
+                    await self._publish_runtime_status()
+                except Exception:
+                    logger.debug("运行时状态发布失败", exc_info=True)
+            # 控制命令（补拉/热更新等）：每 15 秒认领执行一次。
+            if now - last_command_poll_at >= 15:
+                last_command_poll_at = now
+                try:
+                    await self._poll_control_commands()
+                except Exception:
+                    logger.debug("控制命令轮询失败", exc_info=True)
 
             # Long-running housekeeping. Each branch is rate-limited so
             # a misconfiguration can't make health checks expensive.
@@ -488,6 +551,84 @@ class MessageProcessor:
                     self._run_id_map_gc()
                 except Exception:
                     logger.debug("id_map 清理失败", exc_info=True)
+
+    async def _publish_runtime_status(self):
+        """把队列统计、媒体目录与外部指标写入 runtime_status 表。"""
+        with self._runtime_metrics_lock:
+            metrics = dict(self._runtime_metrics)
+        pending = sending = 0
+        dead_pending = 0
+        try:
+            with contextlib.closing(self._connect()) as db:
+                for state, count in db.execute(
+                    "SELECT state, COUNT(*) FROM inbound "
+                    "WHERE state IN ('pending','sending') GROUP BY state"
+                ).fetchall():
+                    if state == "pending":
+                        pending = count
+                    elif state == "sending":
+                        sending = count
+                dead_pending = db.execute(
+                    "SELECT COUNT(*) FROM dead_letters WHERE replayed=0"
+                ).fetchone()[0]
+        except sqlite3.Error:
+            pass
+        upsert_status(self._db_path, {
+            "router_connected": self._router_connected,
+            "inbound_pending": pending,
+            "inbound_sending": sending,
+            "dead_letters_pending": dead_pending,
+            "media_files": self._media_dir_stats()[0],
+            "media_bytes": self._media_dir_stats()[1],
+            "uptime": time.monotonic() - self._started_at,
+            **metrics,
+        })
+
+    @staticmethod
+    def _media_dir_stats():
+        try:
+            entries = os.listdir(IMAGE_SAVE_DIR)
+        except OSError:
+            return 0, 0
+        files = 0
+        total = 0
+        for name in entries:
+            path = os.path.join(IMAGE_SAVE_DIR, name)
+            try:
+                if os.path.isfile(path):
+                    files += 1
+                    total += os.stat(path).st_size
+            except OSError:
+                continue
+        return files, total
+
+    async def _poll_control_commands(self):
+        """认领并执行 WebUI 下发的控制命令（补拉、名单热更新等）。"""
+        try:
+            commands = await asyncio.to_thread(claim_commands, self._db_path, 5)
+        except sqlite3.Error:
+            logger.debug("认领控制命令失败", exc_info=True)
+            return
+        for command in commands:
+            handler = self._command_handlers.get(command["command"])
+            if handler is None:
+                finish_command(
+                    self._db_path, command["id"], False,
+                    {"error": f"未知命令 {command['command']}"},
+                )
+                continue
+            try:
+                if asyncio.iscoroutinefunction(handler):
+                    result = await handler(command["payload"])
+                else:
+                    result = await asyncio.to_thread(handler, command["payload"])
+                finish_command(self._db_path, command["id"], True, result)
+            except Exception as exc:
+                logger.warning("控制命令执行失败 command=%s: %s",
+                               command["command"], exc, exc_info=True)
+                finish_command(
+                    self._db_path, command["id"], False, {"error": str(exc)[:500]},
+                )
 
     def _run_image_gc(self):
         """删除超过保留期的入站媒体和用户可见图片。"""
@@ -519,6 +660,26 @@ class MessageProcessor:
                     deleted += 1
                 except OSError:
                     logger.debug("删除旧媒体文件失败 path=%s", path, exc_info=True)
+        # Node sidecar 的入站中间产物（.inbound 子目录）按 24 小时清理。
+        inbound_dir = os.path.join(IMAGE_SAVE_DIR, ".inbound")
+        cutoff = now - 24 * 60 * 60
+        try:
+            entries = os.listdir(inbound_dir)
+        except OSError:
+            entries = []
+        for name in entries:
+            path = os.path.join(inbound_dir, name)
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            if stat.st_mtime >= cutoff:
+                continue
+            try:
+                os.unlink(path)
+                deleted += 1
+            except OSError:
+                logger.debug("删除 .inbound 中间产物失败 path=%s", path, exc_info=True)
         if deleted:
             logger.info("图片目录 GC 完成 deleted=%d", deleted)
 
@@ -554,12 +715,23 @@ class MessageProcessor:
                 count = db.execute("SELECT COUNT(*) FROM id_map").fetchone()[0]
                 if count <= ID_MAP_MAX_ROWS:
                     return
+                rows = db.execute(
+                    "SELECT identifier FROM id_map "
+                    "ORDER BY updated ASC LIMIT ?",
+                    (count - ID_MAP_MAX_ROWS,),
+                ).fetchall()
                 db.execute(
                     "DELETE FROM id_map WHERE identifier IN "
                     "(SELECT identifier FROM id_map "
                     "ORDER BY updated ASC LIMIT ?)",
                     (count - ID_MAP_MAX_ROWS,),
                 )
+            # 同步裁剪内存镜像，避免只清 DB 不清内存导致无界增长。
+            evicted = {row[0] for row in rows}
+            if evicted:
+                with self._id_lock:
+                    for identifier in evicted:
+                        self._id_to_name.pop(identifier, None)
         except Exception:
             logger.debug("id_map 周期清理失败", exc_info=True)
 
@@ -630,7 +802,7 @@ class MessageProcessor:
                     send_queue.get(),
                     timeout=_RECEIVER_WORKER_IDLE_SECONDS,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 receiver_key = normalize_chat_name(receiver)
                 current_task = asyncio.current_task()
                 if (
@@ -662,6 +834,10 @@ class MessageProcessor:
                 send_queue.task_done()
 
     async def _deliver_with_retry(self, receiver, kind, data):
+        # 运行时暂停：会话被 WebUI 暂停时不投递（不重试、不进死信）。
+        if runtime_filters.is_paused(receiver):
+            logger.info("会话已暂停转发，出站丢弃 target=%s type=%s", receiver, kind)
+            return True
         last_error = None
         for attempt in range(1, 4):
             try:
@@ -734,6 +910,10 @@ class MessageProcessor:
                 {"direction": direction, "message": payload},
                 exc,
                 created=_orig_created)
+            self.record_event(
+                "warning",
+                f"出站失败进入死信 direction={direction}: {exc}",
+            )
             logger.exception("处理 MaiBot 回复失败")
 
     @staticmethod
@@ -750,8 +930,17 @@ class MessageProcessor:
                 return
             if not isinstance(data, (list, tuple)):
                 raise ValueError("seglist segment 的 data 必须是数组")
+            sent_any = False
             for child in data:
-                await self._process_segments(child, receiver)
+                try:
+                    await self._process_segments(child, receiver)
+                    sent_any = True
+                except Exception as exc:
+                    # 已有成功段时整体标记部分投递：死信补发会跳过，
+                    # 避免已送达的文本/图片/文件被重复发送。
+                    if sent_any:
+                        raise PartialDeliveryError(exc) from exc
+                    raise
             return
         if seg_type == "dict" and isinstance(data, dict):
             wrapped_type = str(data.get("type", "")).strip().lower()
@@ -793,11 +982,7 @@ class MessageProcessor:
             if self.voice_outbound_enabled:
                 await self._send_voice_segment(receiver, data)
                 return
-            if seg_type == "record":
-                logger.error(
-                    "收到语音消息段，但当前运行模式未启用语音出站"
-                )
-                return
+            # 语音与语音通话记录未启用时统一降级为可读文本，不静默丢弃。
             data = "[语音消息]"
         elif seg_type == "voiceurl":
             await self._handle_voiceurl_segment(receiver, data)
@@ -1185,12 +1370,12 @@ class MessageProcessor:
             future.add_done_callback(notify_loop)
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(cb_done, timeout=0.001)
+        # Backstop: 递增轮询间隔（1ms→10ms→100ms）。长任务（如 65 秒 UI
+        # 命令）期间避免固定 1ms 高频空唤醒事件循环数万次。
+        delay = 0.001
         while not future.done():
-            # Backstop: 1 ms instead of the old 5 ms. Some embedded
-            # IocpProactor builds do not deliver the callback in
-            # time; for those, the worst-case extra latency is 1 ms
-            # per call.
-            await asyncio.sleep(0.001)
+            await asyncio.sleep(delay)
+            delay = min(delay * 10, 0.1)
         return future.result()
 
     async def _queue_outbound(self, receiver, kind, data, priority=None):
@@ -1206,7 +1391,7 @@ class MessageProcessor:
                 self._send_queue.put((receiver, kind, data, completion, priority)),
                 timeout=2,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise RuntimeError("微信发送队列已满") from exc
         await completion
 
@@ -1276,7 +1461,7 @@ class MessageProcessor:
                 if content_length and int(content_length) > MAX_MEDIA_BYTES:
                     raise ValueError("远程图片超过尺寸上限")
                 raw = response.read(MAX_MEDIA_BYTES + 1)
-        except (HTTPError, URLError, TimeoutError, socket.timeout) as exc:
+        except (HTTPError, URLError, TimeoutError) as exc:
             raise ValueError("远程图片下载失败") from exc
         if len(raw) > MAX_MEDIA_BYTES:
             raise ValueError("远程图片超过尺寸上限")
@@ -2419,6 +2604,9 @@ class MessageProcessor:
             )
             if has_local_file:
                 try:
+                    size = os.path.getsize(content)
+                    if size > MAX_MEDIA_BYTES:
+                        raise ValueError("入站语音超过尺寸上限")
                     raw = Path(content).read_bytes()
                     logger.debug(
                         "转换入站语音为 MaiBot voice 段 path=%s bytes=%d",
@@ -2429,7 +2617,7 @@ class MessageProcessor:
                         type="voice",
                         data=base64.b64encode(raw).decode("ascii"),
                     )
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
                     logger.warning("读取入站语音文件失败 path=%s: %s", content, exc)
             logger.debug("入站语音缺少可读本地文件，降级为文字 path=%r", content)
             return Seg(type="text", data="[语音消息]")
@@ -2761,11 +2949,17 @@ class MessageProcessor:
                 with lock:
                     self._avatar_downloads.discard(key)
 
-        threading.Thread(
-            target=cache,
-            name="maibot-avatar-cache",
-            daemon=True,
-        ).start()
+        # 复用常驻辅助线程池并发下载，避免每个头像 URL 新建线程；
+        # 并发上限由线程池默认大小约束。
+        try:
+            _AUX_EXECUTOR.submit(cache)
+        except RuntimeError:
+            # 线程池已 shutdown（停止流程中），降级为直连 daemon 线程。
+            threading.Thread(
+                target=cache,
+                name="maibot-avatar-cache",
+                daemon=True,
+            ).start()
 
     def _router_is_connected(self):
         """Use the installed Legacy Router connection probe only if present."""
@@ -2973,6 +3167,31 @@ class MessageProcessor:
                 "CREATE INDEX IF NOT EXISTS dead_letters_ready_idx "
                 "ON dead_letters(replayed,manual,created)"
             )
+            # 跨进程运行时表：control_commands / runtime_events / runtime_status。
+            # 必须在本连接内建表，嵌套打开第二个写连接会因 WAL 写锁互等超时。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS control_commands ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "command TEXT NOT NULL, "
+                "payload TEXT NOT NULL DEFAULT '{}', "
+                "status TEXT NOT NULL DEFAULT 'pending', "
+                "requested_at REAL NOT NULL, "
+                "executed_at REAL, "
+                "result TEXT)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS runtime_events ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "level TEXT NOT NULL DEFAULT 'info', "
+                "message TEXT NOT NULL, "
+                "created REAL NOT NULL)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS runtime_status ("
+                "key TEXT PRIMARY KEY, "
+                "value TEXT NOT NULL, "
+                "updated REAL NOT NULL)"
+            )
             # Clean up old replayed dead letters and ancient sent inbound rows
             # to prevent unbounded SQLite growth.
             db.execute("DELETE FROM dead_letters WHERE replayed=1 AND created<?",
@@ -2981,6 +3200,11 @@ class MessageProcessor:
                        (time.time() - 86400 * 7,))
             db.execute("DELETE FROM dead_letters WHERE created<?",
                        (time.time() - 86400 * 30,))
+        # 启动事件在事务外写，避免连接嵌套。
+        store_record_event(
+            self._db_path, "info",
+            f"WeMai 核心进程启动 pid={os.getpid()}",
+        )
 
     def _store_dead_letter(self, message_id, payload, error, created=None):
         # retry_safe=False 表示"已开始发送、结果未知"，自动补发可能重复发送，
@@ -3013,6 +3237,7 @@ class MessageProcessor:
                     logger.info("出站死信补发已安排 count=%d", replayed)
             except Exception:
                 logger.exception("出站死信补发失败")
+                self.record_event("warning", "出站死信补发失败")
             await asyncio.sleep(interval)
 
     def replay_dead_letters(self, limit=100):

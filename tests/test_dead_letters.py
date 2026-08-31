@@ -128,7 +128,7 @@ class DeadLetterStoreTests(unittest.TestCase):
                 "VALUES(?,?,'sent',0,0,?,?)",
                 ("m5", "{}", 1.0, "legacy:m5"),
             )
-        calls = self._make_replayable()
+        self._make_replayable()
         self.processor._inbound_session_key_from_stored = lambda stored, mid: "key"
         try:
             replayed = self.processor.replay_dead_letters(limit=50)

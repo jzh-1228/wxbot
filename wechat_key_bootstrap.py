@@ -7,6 +7,7 @@ import os
 import re
 import struct
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -194,6 +195,9 @@ class WechatKeyBootstrap:
             )
             if not account.id or not account.wxid or account.process_id <= 0:
                 raise WechatKeyProtocolError("助手账号条目无效")
+            # id 会拼进提权命令行参数，限制字符集防止注入额外参数。
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", account.id):
+                raise WechatKeyProtocolError("助手账号 ID 格式无效")
             accounts.append(account)
         result = WechatKeyStatus(state, tuple(accounts), str(payload.get("errorCode") or ""))
         self._last_accounts = {item.id: item for item in result.accounts}
@@ -217,9 +221,29 @@ class WechatKeyBootstrap:
             raise CredentialError("凭据保存路径未配置")
         save_verified_credential(self.credentials_path, credential, self.verifier)
 
-    def _acquire_elevated(self, selected):
-        payload = _run_elevated_helper(self.helper_path, selected)
-        return validate_acquired_payload(payload, selected)
+    def _acquire_elevated(self, selected, timeout=20.0):
+        """在 watchdog 线程中执行提权获取，避免 UAC 弹窗不处理时无限阻塞。
+
+        超时后线程继续以 daemon 运行（管道句柄随进程退出释放），请求线程
+        不再等待，避免 WebUI 请求线程永久挂起。
+        """
+        result = {}
+        error = {}
+
+        def _run():
+            try:
+                result["value"] = _run_elevated_helper(self.helper_path, selected)
+            except BaseException as exc:
+                error["value"] = exc
+
+        thread = threading.Thread(target=_run, name="wemai-key-acquire", daemon=True)
+        thread.start()
+        thread.join(float(timeout))
+        if thread.is_alive():
+            raise WechatKeyTimeout("等待管理员授权超时，请重试")
+        if "value" in error:
+            raise error["value"]
+        return validate_acquired_payload(result["value"], selected)
 
 
 def verify_database_credential(

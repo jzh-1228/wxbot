@@ -32,7 +32,9 @@ def check_dependencies() -> list[dict[str, str]]:
                 installed = metadata.version(distribution)
             except metadata.PackageNotFoundError:
                 installed = "未知"
-            if installed != required_version:
+            # 主版本一致即可：补丁版本差异不影响兼容性，
+            # 精确匹配会让 wheelhouse 外的同版本系也被判缺失。
+            if installed.split(".")[0] != required_version.split(".")[0]:
                 missing.append({
                     "package": distribution,
                     "reason": f"当前版本 {installed}",

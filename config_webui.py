@@ -6,9 +6,11 @@ import contextlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import threading
 import time
@@ -20,7 +22,17 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from local_inbound_credentials import CredentialError, load_credentials, save_credentials
+from runtime_store import (
+    read_commands as read_control_commands,
+)
+from runtime_store import (
+    read_events,
+    read_status,
+    submit_command,
+)
 from wechat_key_bootstrap import WechatKeyError
+
+logger = logging.getLogger(__name__)
 
 DEFAULTS = {
     "LOCAL_INBOUND_DISPATCH_WORKERS": "8",
@@ -44,8 +56,12 @@ DEFAULTS = {
 
 EDITABLE_KEYS = tuple(DEFAULTS)
 SECRET_KEYS = {"WEBUI_PASSWORD"}
-BOOL_KEYS = set()
 LIST_KEYS = {"LOCAL_INBOUND_ALLOWLIST", "LOCAL_INBOUND_BLOCKLIST"}
+# WebUI 会话有效期与容量上限：泄漏的 cookie 不应永久有效。
+SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
+MAX_SESSIONS = 64
+LOGIN_LOCKOUT_AFTER = 5
+LOGIN_LOCKOUT_SECONDS = 60.0
 BOUNDED_INT_KEYS = {
     "LOCAL_INBOUND_DISPATCH_WORKERS": (1, 32, "本地入站解析并发"),
     "LOCAL_INBOUND_POLL_INTERVAL_MS": (100, 60000, "本地入站轮询间隔"),
@@ -78,18 +94,6 @@ def _is_mandatory_system_entry(value: object) -> bool:
         or "@kefu.openim" in normalized
         or normalized in _MANDATORY_SYSTEM_ENTRIES
     )
-
-
-def _parse_bool_value(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        normalized = value.strip().casefold()
-        if normalized in {"true", "1", "yes", "on"}:
-            return True
-        if normalized in {"false", "0", "no", "off", ""}:
-            return False
-    raise ValueError("布尔配置必须是 true 或 false")
 
 
 def _decode_env_value(raw: str) -> str:
@@ -164,9 +168,7 @@ def validate_updates(payload: object, current: dict[str, str]) -> dict[str, str]
         if key not in payload:
             continue
         value = payload[key]
-        if key in BOOL_KEYS:
-            updates[key] = "true" if _parse_bool_value(value) else "false"
-        elif key in LIST_KEYS:
+        if key in LIST_KEYS:
             if not isinstance(value, str):
                 raise ValueError(f"{key} 必须是文本")
             entries = []
@@ -206,7 +208,7 @@ def validate_updates(payload: object, current: dict[str, str]) -> dict[str, str]
     try:
         file_max_bytes = int(merged["FILE_MAX_BYTES"])
     except ValueError as exc:
-        raise ValueError("普通文件上限必须是有效的 MB 数值") from exc
+        raise ValueError("普通文件上限必须是有效的字节数值") from exc
     if not 1 <= file_max_bytes <= 200 * 1024 * 1024:
         raise ValueError("普通文件上限必须在 1 字节到 200 MB 之间")
     for key, (minimum, maximum, label) in BOUNDED_INT_KEYS.items():
@@ -574,6 +576,69 @@ button svg{width:15px;height:15px}
     </main>
   </div>
 </div>
+<div class="ops-panel" style="max-width:1200px;margin:0 auto 40px;padding:0 16px">
+  <h2 style="font-size:16px;margin:24px 0 10px">运行状态与运维</h2>
+  <div class="ops-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px">
+    <div style="background:#0f1b24;border:1px solid #1e3a4d;border-radius:8px;padding:12px">
+      <div style="color:#7899ac;font-size:12px">核心进程</div>
+      <div id="metricCoreState" style="font-size:18px;margin-top:4px">-</div>
+    </div>
+    <div style="background:#0f1b24;border:1px solid #1e3a4d;border-radius:8px;padding:12px">
+      <div style="color:#7899ac;font-size:12px">入站队列</div>
+      <div id="metricInbound" style="font-size:18px;margin-top:4px">-</div>
+    </div>
+    <div style="background:#0f1b24;border:1px solid #1e3a4d;border-radius:8px;padding:12px">
+      <div style="color:#7899ac;font-size:12px">待处理死信</div>
+      <div id="metricDeadLetters" style="font-size:18px;margin-top:4px">-</div>
+    </div>
+    <div style="background:#0f1b24;border:1px solid #1e3a4d;border-radius:8px;padding:12px">
+      <div style="color:#7899ac;font-size:12px">媒体目录</div>
+      <div id="metricMedia" style="font-size:18px;margin-top:4px">-</div>
+    </div>
+    <div style="background:#0f1b24;border:1px solid #1e3a4d;border-radius:8px;padding:12px">
+      <div style="color:#7899ac;font-size:12px">MaiBot 连接</div>
+      <div id="metricRouter" style="font-size:18px;margin-top:4px">-</div>
+    </div>
+    <div style="background:#0f1b24;border:1px solid #1e3a4d;border-radius:8px;padding:12px">
+      <div style="color:#7899ac;font-size:12px">微信 UI 心跳</div>
+      <div id="metricUiHeartbeat" style="font-size:18px;margin-top:4px">-</div>
+    </div>
+    <div style="background:#0f1b24;border:1px solid #1e3a4d;border-radius:8px;padding:12px">
+      <div style="color:#7899ac;font-size:12px">语音宿主</div>
+      <div id="metricVoice" style="font-size:18px;margin-top:4px">-</div>
+    </div>
+  </div>
+  <div class="ops-row" style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px">
+    <div style="background:#0f1b24;border:1px solid #1e3a4d;border-radius:8px;padding:14px">
+      <div style="font-size:14px;font-weight:600;margin-bottom:8px">死信管理</div>
+      <div id="deadLettersBox" style="max-height:280px;overflow:auto;font-size:12px">
+        <div class="log-empty">加载中...</div>
+      </div>
+      <div style="margin-top:8px;display:flex;gap:8px">
+        <button type="button" style="height:30px;font-size:12px;padding:0 12px" onclick="deadLettersAction(true)">重发所选</button>
+        <button type="button" style="height:30px;font-size:12px;padding:0 12px" onclick="deadLettersAction(false)">放弃所选</button>
+        <button type="button" style="height:30px;font-size:12px;padding:0 12px" onclick="loadDeadLetters()">刷新</button>
+      </div>
+    </div>
+    <div style="background:#0f1b24;border:1px solid #1e3a4d;border-radius:8px;padding:14px">
+      <div style="font-size:14px;font-weight:600;margin-bottom:8px">停机消息补拉</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <select id="backfillSession" style="max-width:220px;min-height:32px"></select>
+        <input id="backfillHours" type="number" value="24" min="1" max="168" style="width:70px;min-height:32px" title="最近多少小时">
+        <input id="backfillCount" type="number" value="50" min="1" max="200" style="width:70px;min-height:32px" title="最多条数">
+        <button type="button" style="height:32px;font-size:12px;padding:0 12px" onclick="runBackfill()">补拉</button>
+      </div>
+      <div style="margin-top:10px">
+        <div style="font-size:13px;font-weight:600;margin-bottom:6px">会话暂停</div>
+        <div id="sessionToggleBox" style="max-height:150px;overflow:auto;font-size:12px"></div>
+      </div>
+      <div style="margin-top:10px">
+        <div style="font-size:13px;font-weight:600;margin-bottom:6px">最近命令</div>
+        <div id="commandHistory" style="font-size:12px;color:#7899ac"></div>
+      </div>
+    </div>
+  </div>
+</div>
 <div class="toast-container" id="toastContainer"></div>
 <script>
 var form=document.querySelector("#form");var toastContainer=document.querySelector("#toastContainer");var configured={};var autoRefreshTimer=null;var allLogLines=[];var conversationOptions=[];var selectedConversationIds=new Set();
@@ -617,6 +682,20 @@ document.querySelector("#shutdown").addEventListener("click",function(){control(
 document.querySelector("#saveCredentials").addEventListener("click",saveCredentials);
 document.querySelector("#acquireWechatKey").addEventListener("click",acquireWechatKey);
 load().catch(function(err){notify(err.message,"error")});setInterval(loadStatus,3000);
+/* ---- 运行状态与运维面板 ---- */
+var deadLetterSelection=new Set();var filterState={paused:[],allowlist:[],blocklist:[]};
+function opsText(id,text,color){var el=document.getElementById(id);if(el){el.textContent=text;el.style.color=color||""}}
+async function loadMetrics(){try{var d=await api("/api/metrics?_="+Date.now());opsText("metricInbound","待处理 "+d.inbound_pending+" · 发送中 "+d.inbound_sending);opsText("metricDeadLetters",String(d.dead_letters_pending||0));opsText("metricMedia",d.media_files+" 个 · "+fmtSize(d.media_bytes||0));opsText("metricRouter",d.router_connected?"已连接":"断开",d.router_connected?"#4caf50":"#e57373");opsText("metricUiHeartbeat",(d.ui_heartbeat_age||0)+" 秒",(d.ui_heartbeat_age||0)<60?"#4caf50":"#e57373");opsText("metricVoice",d.voice_running?"运行中":"已停止",d.voice_running?"#4caf50":"#e57373");var core=await api("/api/status?_="+Date.now());opsText("metricCoreState",core.label||core.state||"-")}catch(err){opsText("metricInbound","加载失败")}}
+async function loadDeadLetters(){var box=document.getElementById("deadLettersBox");try{var d=await api("/api/dead-letters?limit=100&_="+Date.now());var rows=d.deadLetters||[];if(!rows.length){box.innerHTML='<div class="log-empty">暂无死信</div>';return}var h="";for(var i=0;i<rows.length;i++){var r=rows[i];var checked=deadLetterSelection.has(r.id);var cls=r.replayed?"已放弃":(r.manual?"待重发":"待补发");h+='<label style="display:block;padding:4px 0;border-bottom:1px solid #142a38;cursor:pointer"><input type="checkbox" '+(checked?"checked":"")+' onchange="toggleDeadLetter('+r.id+')" style="margin-right:6px">['+cls+'] ['+(r.direction||"")+'] '+escHtml((r.error||r.messageId||String(r.id)).slice(0,80))+'<span style="color:#7899ac;margin-left:6px">'+new Date(r.created*1000).toLocaleString()+"</span></label>"}box.innerHTML=h}catch(err){box.innerHTML='<div class="log-empty">加载失败: '+escHtml(err.message)+"</div>"}}
+function toggleDeadLetter(id){if(deadLetterSelection.has(id))deadLetterSelection.delete(id);else deadLetterSelection.add(id)}
+async function deadLettersAction(replay){var ids=Array.from(deadLetterSelection);if(!ids.length){notify("请先勾选死信","error");return}try{var d=await api(replay?"/api/dead-letters/replay":"/api/dead-letters/discard",{method:"POST",body:JSON.stringify({ids:ids})});notify((replay?"已安排重发 ":"已放弃 ")+d.affected+" 条","success");deadLetterSelection.clear();loadDeadLetters()}catch(err){notify(err.message,"error")}}
+async function loadBackfillOptions(){try{var d=await api("/api/backfill/options?_="+Date.now());var sel=document.getElementById("backfillSession");var opts=d.conversations||[];sel.innerHTML="";for(var i=0;i<opts.length;i++){var o=opts[i];var opt=document.createElement("option");opt.value=o.id||o.name;opt.textContent=(o.type==="group"?"[群聊] ":"[私聊] ")+(o.name||o.id);sel.appendChild(opt)}renderSessionToggles(d.conversations||[],d.commands||[])}catch(err){notify(err.message,"error")}}
+function renderSessionToggles(conversations,commands){var box=document.getElementById("sessionToggleBox");var paused=new Set(filterState.paused);var h="";for(var i=0;i<Math.min(conversations.length,100);i++){var c=conversations[i];var key=c.id||c.name;var on=paused.has(key);h+='<label style="display:block;padding:3px 0;cursor:pointer"><input type="checkbox" '+(on?"checked":"")+' onchange="togglePause(\''+escHtml(key)+'\',this.checked)" style="margin-right:6px">'+(on?"⏸ ":"")+escHtml(c.name||c.id)+"</label>"}box.innerHTML=h||'<div class="log-empty">暂无会话</div>';var hist=document.getElementById("commandHistory");var hh="";for(var j=0;j<(commands||[]).length;j++){var cmd=commands[j];hh+=escHtml(cmd.command+" · "+cmd.status+" · "+new Date(cmd.requestedAt*1000).toLocaleTimeString())+"<br>"}hist.innerHTML=hh||"暂无命令"}
+async function loadFilters(){try{var d=await api("/api/filters?_="+Date.now());filterState=d.filters||filterState}catch(err){/* 面板降级为空状态 */}}
+function togglePause(key,on){var s=new Set(filterState.paused);if(on)s.add(key);else s.delete(key);saveFilters(Array.from(s))}
+async function saveFilters(paused){try{var d=await api("/api/filters",{method:"POST",body:JSON.stringify({paused:paused})});notify("暂停状态已提交，稍后生效","success");setTimeout(function(){loadFilters();loadBackfillOptions()},3000)}catch(err){notify(err.message,"error")}}
+async function runBackfill(){var sel=document.getElementById("backfillSession");if(!sel.value){notify("请先选择会话","error");return}var hours=Number(document.getElementById("backfillHours").value)||24;var count=Number(document.getElementById("backfillCount").value)||50;try{var d=await api("/api/backfill",{method:"POST",body:JSON.stringify({sessionId:sel.value,sinceMs:(Date.now()-hours*3600000),count:count})});notify("补拉已安排（命令 #"+d.commandId+"），完成后可在命令历史查看结果","success");setTimeout(loadBackfillOptions,8000)}catch(err){notify(err.message,"error")}}
+setInterval(function(){loadMetrics();loadDeadLetters()},15000);loadMetrics();loadDeadLetters();loadBackfillOptions();loadFilters();
 </script>
 </body></html>
 """
@@ -712,7 +791,9 @@ class ConfigWebUIServer:
         ))
         self.wechat_key_bootstrap = wechat_key_bootstrap
         self._wechat_key_lock = threading.Lock()
-        self._sessions: set[str] = set()
+        # token -> 过期时间；登录成功后定期清理，改密时整体清空。
+        self._sessions: dict[str, float] = {}
+        self._login_failures: dict[str, tuple[int, float]] = {}
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._conversation_cache: list[dict[str, object]] = []
@@ -745,6 +826,34 @@ class ConfigWebUIServer:
     def invalidate_conversation_cache(self) -> None:
         with self._conversation_cache_lock:
             self._conversation_cache_expires = 0.0
+
+    def _purge_sessions(self) -> None:
+        """清理过期会话并维持容量上限；登录成功时调用。"""
+        now = time.time()
+        expired = [
+            token for token, expires_at in self._sessions.items()
+            if expires_at < now
+        ]
+        for token in expired:
+            self._sessions.pop(token, None)
+        overflow = len(self._sessions) - MAX_SESSIONS
+        if overflow > 0:
+            for token in sorted(self._sessions, key=self._sessions.get)[:overflow]:
+                self._sessions.pop(token, None)
+
+    def diagnostics_config(self) -> dict:
+        """诊断模块需要的路径与连接配置（不含任何密钥）。"""
+        project_root = Path(__file__).resolve().parent
+        env_values = read_env_file(self.env_path)
+        return {
+            "credentials_path": str(self.credentials_path),
+            "node_path": str(self.local_inbound_node_path),
+            "verifier_path": str(project_root / "local_inbound" / "verify-database-key.js"),
+            "ffmpeg_path": str(project_root / "local_inbound" / "vendor" / "ffmpeg.exe"),
+            "id_map_path": str(self.id_map_path),
+            "media_dir": env_values.get("IMAGE_SAVE_DIR") or "WeMai媒体",
+            "maibot_api_url": env_values.get("MAIBOT_API_URL") or "",
+        }
 
     def _make_handler(self):
         owner = self
@@ -798,6 +907,74 @@ class ConfigWebUIServer:
                 lines = data.decode("utf-8", "replace").splitlines()
                 return lines[-limit:], size
 
+            def _handle_dead_letters_list(self):
+                try:
+                    params = parse_qs(urlsplit(self.path).query)
+                    try:
+                        limit = max(1, min(200, int(params.get("limit", ["50"])[0])))
+                    except ValueError:
+                        limit = 50
+                    db = sqlite3.connect(str(owner.id_map_path), timeout=5)
+                    try:
+                        db.execute("PRAGMA busy_timeout=5000")
+                        rows = db.execute(
+                            "SELECT id,message_id,error,created,replayed,manual,payload "
+                            "FROM dead_letters ORDER BY id DESC LIMIT ?",
+                            (limit,),
+                        ).fetchall()
+                    finally:
+                        db.close()
+                    letters = []
+                    for row in rows:
+                        direction = "unknown"
+                        with contextlib.suppress(TypeError, json.JSONDecodeError):
+                            direction = json.loads(row[6] or "{}").get("direction", "unknown")
+                        letters.append({
+                            "id": row[0],
+                            "messageId": row[1] or "",
+                            "error": (row[2] or "")[:300],
+                            "created": row[3],
+                            "replayed": bool(row[4]),
+                            "manual": bool(row[5]),
+                            "direction": direction,
+                        })
+                    self._json(HTTPStatus.OK, {"deadLetters": letters})
+                except sqlite3.Error as exc:
+                    self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {
+                        "error": f"读取死信失败: {exc}",
+                    })
+
+            def _dead_letters_action(self, replay):
+                supplied = self._read_json()
+                ids = supplied.get("ids") if isinstance(supplied, dict) else None
+                if not isinstance(ids, list) or not ids:
+                    raise ValueError("请选择要处理的死信")
+                ids = [int(item) for item in ids if str(item).isdigit()]
+                if not ids:
+                    raise ValueError("死信 ID 无效")
+                placeholders = ",".join("?" * len(ids))
+                db = sqlite3.connect(str(owner.id_map_path), timeout=10)
+                try:
+                    db.execute("PRAGMA busy_timeout=10000")
+                    if replay:
+                        # 手动重发：manual=1 不受 TTL 自动放弃影响，created 刷新
+                        # 让重放循环立即命中（manual 行不按 created 放弃）。
+                        db.execute(
+                            f"UPDATE dead_letters SET replayed=0, manual=1, "
+                            f"created=? WHERE id IN ({placeholders})",
+                            (time.time(), *ids),
+                        )
+                    else:
+                        db.execute(
+                            f"UPDATE dead_letters SET replayed=1 WHERE id IN ({placeholders})",
+                            ids,
+                        )
+                    db.commit()
+                    affected = db.total_changes
+                finally:
+                    db.close()
+                self._json(HTTPStatus.OK, {"ok": True, "affected": affected})
+
             def _handle_logs(self):
                 params = parse_qs(urlsplit(self.path).query)
                 lines_param = params.get("lines", ["200"])[0]
@@ -828,7 +1005,18 @@ class ConfigWebUIServer:
                 return morsel.value if morsel else ""
 
             def _authenticated(self) -> bool:
-                return not owner.password or self._session() in owner._sessions
+                if not owner.password:
+                    return True
+                token = self._session()
+                if not token:
+                    return False
+                expires_at = owner._sessions.get(token)
+                if expires_at is None:
+                    return False
+                if expires_at < time.time():
+                    owner._sessions.pop(token, None)
+                    return False
+                return True
 
             def _require_auth(self) -> bool:
                 if self._authenticated():
@@ -845,8 +1033,9 @@ class ConfigWebUIServer:
                     length = int(self.headers.get("Content-Length", "0"))
                 except ValueError as exc:
                     raise ValueError("请求长度无效") from exc
-                if length > 65536:
-                    raise ValueError("请求内容过大")
+                if not 0 <= length <= 65536:
+                    # 负数会落入 rfile.read(-1) 永久阻塞；统一拒绝非法长度。
+                    raise ValueError("请求长度无效")
                 return json.loads(self.rfile.read(length) or b"{}")
 
             def _require_same_origin(self) -> bool:
@@ -864,7 +1053,29 @@ class ConfigWebUIServer:
                 self._json(HTTPStatus.FORBIDDEN, {"error": "拒绝跨站控制请求"})
                 return False
 
+            def _require_loopback_host(self) -> bool:
+                """无密码时必须只接受 loopback Host，堵住 DNS rebinding 攻击面。"""
+                if owner.password:
+                    return True
+                host_header = self.headers.get("Host", "").strip()
+                host_name = host_header.rsplit(":", 1)[0].strip("[]").casefold()
+                if host_name in {"127.0.0.1", "localhost", "::1"}:
+                    return True
+                self._json(HTTPStatus.FORBIDDEN, {
+                    "error": "未设置密码的 WebUI 只允许本机访问",
+                })
+                return False
+
             def do_GET(self):
+                try:
+                    self._do_get_inner()
+                except (CredentialError, WechatKeyError, ValueError, json.JSONDecodeError) as exc:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception:
+                    logger.exception("WebUI GET 处理异常")
+                    self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "服务器内部错误"})
+
+            def _do_get_inner(self):
                 path = urlsplit(self.path).path
                 if path == "/login":
                     body = LOGIN_HTML.replace("{{ERROR}}", "").encode("utf-8")
@@ -923,6 +1134,43 @@ class ConfigWebUIServer:
                     self._json(HTTPStatus.OK, {
                         "conversations": owner.conversation_options(),
                     })
+                elif path == "/api/metrics":
+                    self._json(HTTPStatus.OK, read_status(owner.id_map_path))
+                elif path == "/api/filters":
+                    status = read_status(owner.id_map_path)
+                    self._json(HTTPStatus.OK, {
+                        "filters": status.get("filters") or {
+                            "paused": [], "allowlist": [], "blocklist": [],
+                        },
+                    })
+                elif path == "/api/dead-letters":
+                    self._handle_dead_letters_list()
+                elif path == "/api/backfill/options":
+                    self._json(HTTPStatus.OK, {
+                        "conversations": owner.conversation_options(),
+                        "commands": read_control_commands(owner.id_map_path, 10),
+                    })
+                elif path == "/api/commands":
+                    self._json(HTTPStatus.OK, {
+                        "commands": read_control_commands(owner.id_map_path, 30),
+                    })
+                elif path == "/api/events":
+                    try:
+                        since = int(parse_qs(urlsplit(self.path).query).get("afterId", ["0"])[0])
+                    except ValueError:
+                        since = 0
+                    self._json(HTTPStatus.OK, {
+                        "events": read_events(owner.id_map_path, since, 50),
+                    })
+                elif path == "/api/diagnose":
+                    config = owner.diagnostics_config()
+                    from diagnostics import run_diagnostics
+
+                    checks = run_diagnostics(config)
+                    self._json(HTTPStatus.OK, {
+                        "ok": all(check["ok"] for check in checks),
+                        "checks": checks,
+                    })
                 elif path == "/health":
                     self._json(HTTPStatus.OK, {"ok": True})
                 elif path == "/api/logs":
@@ -933,21 +1181,62 @@ class ConfigWebUIServer:
             def do_POST(self):
                 path = urlsplit(self.path).path
                 if path == "/login":
-                    length = min(int(self.headers.get("Content-Length", "0")), 4096)
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                    except ValueError:
+                        length = 0
+                    if not 0 <= length <= 4096:
+                        self._send(HTTPStatus.BAD_REQUEST, b"invalid length", "text/plain")
+                        return
                     form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
                     supplied = form.get("password", [""])[0]
+                    client = self.client_address[0] if self.client_address else "unknown"
+                    failures, lockout_until = owner._login_failures.get(client, (0, 0.0))
+                    if time.time() < lockout_until:
+                        self._send(
+                            HTTPStatus.TOO_MANY_REQUESTS,
+                            "尝试过于频繁，请稍后再试".encode(),
+                            "text/plain; charset=utf-8",
+                        )
+                        return
                     if owner.password and hmac.compare_digest(supplied, owner.password):
+                        owner._login_failures.pop(client, None)
+                        owner._purge_sessions()
                         session = secrets.token_urlsafe(32)
-                        owner._sessions.add(session)
+                        owner._sessions[session] = time.time() + SESSION_TTL_SECONDS
                         self.send_response(HTTPStatus.SEE_OTHER)
                         self.send_header("Location", "/")
-                        self.send_header("Set-Cookie", f"wemai_session={session}; HttpOnly; SameSite=Strict; Path=/")
+                        self.send_header(
+                            "Set-Cookie",
+                            f"wemai_session={session}; HttpOnly; SameSite=Strict; "
+                            f"Path=/; Max-Age={int(SESSION_TTL_SECONDS)}",
+                        )
                         self.end_headers()
                     else:
+                        owner._login_failures[client] = (
+                            failures + 1,
+                            time.time() + LOGIN_LOCKOUT_SECONDS
+                            if failures + 1 >= LOGIN_LOCKOUT_AFTER
+                            else 0.0,
+                        )
                         body = LOGIN_HTML.replace("{{ERROR}}", "密码不正确").encode("utf-8")
                         self._send(HTTPStatus.UNAUTHORIZED, body, "text/html; charset=utf-8")
                     return
+                if path == "/logout":
+                    token = self._session()
+                    if token:
+                        owner._sessions.pop(token, None)
+                    self.send_response(HTTPStatus.SEE_OTHER)
+                    self.send_header("Location", "/login")
+                    self.send_header(
+                        "Set-Cookie",
+                        "wemai_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+                    )
+                    self.end_headers()
+                    return
                 if not self._require_auth():
+                    return
+                if not self._require_loopback_host():
                     return
                 if not self._require_same_origin():
                     return
@@ -955,35 +1244,51 @@ class ConfigWebUIServer:
                     if path == "/api/save":
                         current = read_env_file(owner.env_path)
                         supplied = self._read_json()
+                        # 显式清除密码：置空后写入 .env（留空仍表示保留原值）。
+                        clear_password = supplied.pop("clearPassword", False) is True
                         # 密码或 Token 留空表示保留原值，防止页面读取秘密。
                         for key in SECRET_KEYS:
                             if supplied.get(key, None) == "":
                                 supplied.pop(key, None)
+                        if clear_password:
+                            supplied["WEBUI_PASSWORD"] = ""
                         updates = validate_updates(supplied, current)
                         update_env_file(owner.env_path, updates)
+                        if "WEBUI_PASSWORD" in updates:
+                            # 密码轮换后旧会话立即失效。
+                            owner._sessions.clear()
                         self._json(HTTPStatus.OK, {"ok": True, "restartRequired": True})
                     elif path == "/api/credentials":
                         supplied = self._read_json()
                         if not isinstance(supplied, dict):
                             raise ValueError("凭据数据必须是对象")
-                        existing = {}
-                        with contextlib.suppress(CredentialError, OSError):
-                            existing = load_credentials(owner.credentials_path)
+                        if not owner._wechat_key_lock.acquire(blocking=False):
+                            self._json(
+                                HTTPStatus.CONFLICT,
+                                {"error": "正在写入凭据，请勿重复操作"},
+                            )
+                            return
+                        try:
+                            existing = {}
+                            with contextlib.suppress(CredentialError, OSError):
+                                existing = load_credentials(owner.credentials_path)
 
-                        def value(name, existing_name):
-                            current_value = str(supplied.get(name) or "").strip()
-                            return current_value or str(existing.get(existing_name) or "")
+                            def value(name, existing_name):
+                                current_value = str(supplied.get(name) or "").strip()
+                                return current_value or str(existing.get(existing_name) or "")
 
-                        save_credentials(
-                            owner.credentials_path,
-                            account_dir=value("accountDir", "account_dir"),
-                            wxid=value("wxid", "wxid"),
-                            db_key=value("databaseKey", "db_key"),
-                            image_xor_key=value("imageXorKey", "image_xor_key"),
-                            image_aes_key=value("imageAesKey", "image_aes_key"),
-                        )
-                        # 立即回读校验 DPAPI 密文和路径，但不返回任何密钥。
-                        verified = load_credentials(owner.credentials_path)
+                            save_credentials(
+                                owner.credentials_path,
+                                account_dir=value("accountDir", "account_dir"),
+                                wxid=value("wxid", "wxid"),
+                                db_key=value("databaseKey", "db_key"),
+                                image_xor_key=value("imageXorKey", "image_xor_key"),
+                                image_aes_key=value("imageAesKey", "image_aes_key"),
+                            )
+                            # 立即回读校验 DPAPI 密文和路径，但不返回任何密钥。
+                            verified = load_credentials(owner.credentials_path)
+                        finally:
+                            owner._wechat_key_lock.release()
                         owner.invalidate_conversation_cache()
                         self._json(HTTPStatus.OK, {
                             "ok": True,
@@ -994,6 +1299,14 @@ class ConfigWebUIServer:
                     elif path == "/api/wechat-key/acquire":
                         if owner.wechat_key_bootstrap is None:
                             raise ValueError("自动获取密钥助手不可用，请使用手工配置")
+                        # 已有有效凭据时禁止再弹 UAC：项目安全要求。
+                        with contextlib.suppress(CredentialError, OSError):
+                            load_credentials(owner.credentials_path)
+                            self._json(
+                                HTTPStatus.CONFLICT,
+                                {"error": "已有有效凭据，无需重复获取密钥"},
+                            )
+                            return
                         supplied = self._read_json()
                         account_id = str(supplied.get("accountId") or "").strip()
                         if not account_id:
@@ -1010,6 +1323,82 @@ class ConfigWebUIServer:
                             owner._wechat_key_lock.release()
                         owner.invalidate_conversation_cache()
                         self._json(HTTPStatus.OK, result)
+                    elif path == "/api/filters":
+                        supplied = self._read_json()
+                        if not isinstance(supplied, dict):
+                            raise ValueError("过滤配置必须是对象")
+                        paused = supplied.get("paused")
+                        allowlist = supplied.get("allowlist")
+                        blocklist = supplied.get("blocklist")
+                        if (
+                            isinstance(allowlist, list) and allowlist
+                            and isinstance(blocklist, list) and blocklist
+                        ):
+                            raise ValueError("入站白名单和黑名单不能同时启用")
+                        payload = {}
+                        if isinstance(paused, list):
+                            payload["paused"] = [
+                                str(item) for item in paused if str(item).strip()
+                            ]
+                        if isinstance(allowlist, list):
+                            payload["allowlist"] = [
+                                str(item) for item in allowlist if str(item).strip()
+                            ]
+                        if isinstance(blocklist, list):
+                            payload["blocklist"] = [
+                                str(item) for item in blocklist if str(item).strip()
+                            ]
+                        if not payload:
+                            raise ValueError("没有需要更新的过滤配置")
+                        # 名单持久化到 .env，下次启动仍生效。
+                        if "allowlist" in payload or "blocklist" in payload:
+                            current = read_env_file(owner.env_path)
+                            updates = {}
+                            if "allowlist" in payload:
+                                updates["LOCAL_INBOUND_ALLOWLIST"] = "\n".join(payload["allowlist"])
+                            if "blocklist" in payload:
+                                updates["LOCAL_INBOUND_BLOCKLIST"] = "\n".join(payload["blocklist"])
+                            try:
+                                update_env_file(
+                                    owner.env_path,
+                                    validate_updates(updates, current),
+                                )
+                            except ValueError as exc:
+                                raise ValueError(f"名单校验失败：{exc}") from exc
+                        command_id = submit_command(
+                            owner.id_map_path, "update_filters", payload,
+                        )
+                        self._json(HTTPStatus.ACCEPTED, {
+                            "ok": True, "commandId": command_id,
+                        })
+                    elif path == "/api/dead-letters/replay":
+                        self._dead_letters_action(replay=True)
+                    elif path == "/api/dead-letters/discard":
+                        self._dead_letters_action(replay=False)
+                    elif path == "/api/backfill":
+                        supplied = self._read_json()
+                        if not isinstance(supplied, dict):
+                            raise ValueError("补拉参数必须是对象")
+                        session_id = str(supplied.get("sessionId") or "").strip()
+                        if not session_id:
+                            raise ValueError("请选择要补拉的会话")
+                        try:
+                            since_ms = float(supplied.get("sinceMs") or 0)
+                            count = int(supplied.get("count") or 50)
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError("补拉时间或数量无效") from exc
+                        if not 1 <= count <= 200:
+                            raise ValueError("补拉数量必须在 1 到 200 之间")
+                        if since_ms <= 0:
+                            since_ms = (time.time() - 24 * 3600) * 1000
+                        command_id = submit_command(owner.id_map_path, "backfill", {
+                            "sessionId": session_id,
+                            "sinceMs": int(since_ms),
+                            "count": count,
+                        })
+                        self._json(HTTPStatus.ACCEPTED, {
+                            "ok": True, "commandId": command_id,
+                        })
                     elif path in {"/api/start", "/api/stop", "/api/restart", "/api/shutdown"}:
                         callbacks = {
                             "/api/start": owner.start_callback,

@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 
 _VOICE_MAX_SECONDS = 60.0
 _VOICE_COMMAND_TIMEOUT_SECONDS = 65.0
+# 等待全局 UI 独占的最长时间：VoiceHost 崩溃时 gate 可能无法释放，
+# 发送线程不能永久阻塞。
+_GATE_WAIT_TIMEOUT_SECONDS = 15.0
 
 
 class OutboundUIGate:
@@ -29,12 +32,16 @@ class OutboundUIGate:
         self._voice_active = False
         self._voice_waiters = 0
 
-    def acquire_send(self):
+    def acquire_send(self, timeout=_GATE_WAIT_TIMEOUT_SECONDS):
         with self._condition:
             self._send_waiters += 1
             try:
+                deadline = time.monotonic() + float(timeout)
                 while self._voice_active:
-                    self._condition.wait()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise VoiceHostError("等待语音完成超时（语音宿主可能已崩溃）")
+                    self._condition.wait(remaining)
                 self._active_sends += 1
             finally:
                 self._send_waiters = max(0, self._send_waiters - 1)
@@ -45,12 +52,16 @@ class OutboundUIGate:
             if self._active_sends == 0:
                 self._condition.notify_all()
 
-    def acquire_voice(self):
+    def acquire_voice(self, timeout=_GATE_WAIT_TIMEOUT_SECONDS):
         with self._condition:
             self._voice_waiters += 1
             try:
+                deadline = time.monotonic() + float(timeout)
                 while self._voice_active or self._active_sends or self._send_waiters:
-                    self._condition.wait()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise VoiceHostError("等待发送队列空闲超时，拒绝开始语音录制")
+                    self._condition.wait(remaining)
                 self._voice_active = True
             finally:
                 self._voice_waiters = max(0, self._voice_waiters - 1)
@@ -106,7 +117,6 @@ def native_play_and_record(wav_path, device=None, start_delay=_VOICE_START_DELAY
     """
     import ctypes
     import wave
-    from pathlib import Path
 
     import numpy as np
     import sounddevice as sd
@@ -297,6 +307,10 @@ class WeMaiVoiceBackend:
                 error = VoiceHostError("语音宿主连接已断开")
                 self.last_error = error
                 self._fail_pending(error)
+                # 语音宿主异常退出时释放全局 UI 独占：正在 acquire_send/
+                # acquire_voice 的线程要么拿到超时异常，要么被 notify 唤醒，
+                # 不会再永久阻塞。
+                self.outbound_ui_gate.release_voice()
 
     @staticmethod
     def _read_log_lines(stream):

@@ -321,7 +321,7 @@ class WeChatListenerCompat4113:
 
     def __init__(self, target_chats=None, callback=None, command_queue=None,
                  stop_event=None, heartbeat=None, outgoing_registry=None,
-                 main_window_hwnd=None):
+                 main_window_hwnd=None, receipt_check=None):
         self.target_specs = self._normalize_targets(target_chats)
         self.target_names = [item["name"] for item in self.target_specs]
         self.listening_target_names = []
@@ -330,17 +330,23 @@ class WeChatListenerCompat4113:
         self.stop_event = stop_event
         self.heartbeat = heartbeat
         self.outgoing_registry = outgoing_registry
+        # 出站回读确认：发送后查询本地数据库验证消息已入库。
+        # 由 main.py 在入站 sidecar 就绪后注入；None 时跳过确认。
+        self.receipt_check = receipt_check
         self.running = False
         self.startup_error = None
         self.command_active = False
         self.command_started = None
         self._closed = False
+        # 会话名 -> (独立窗口 hwnd, 是否由机器人打开)。用户手动打开的
+        # 窗口在 close/TTL 换新时不能关闭。
         self._sessions = {}
         self._session_opened_at = {}
         self._session_locks = {}
         self._session_locks_guard = threading.Lock()
         self._main_lock = threading.RLock()
         self._main_hwnd = main_window_hwnd
+        self._main_pid = None
         self._clipboard_sequence = None
 
     # ---------- 构造辅助 ----------
@@ -373,6 +379,7 @@ class WeChatListenerCompat4113:
                 if user32.IsIconic(hwnd):
                     user32.ShowWindow(hwnd, SW_RESTORE)
                 self._main_hwnd = hwnd
+                self._main_pid = _window_pid(hwnd)
                 logger.info("微信主窗口已就绪 hwnd=%s", hwnd)
                 return hwnd
             logger.warning("主窗口不可见（可能被收进托盘），尝试重新拉起微信")
@@ -398,7 +405,9 @@ class WeChatListenerCompat4113:
         hwnd = None
         while time.time() < deadline:
             time.sleep(0.8)
-            hwnd = find_main_window()
+            # 多开时必须钉住原实例：主窗口句柄失效后无 PID 的“面积最大”
+            # 选择可能落到另一个微信实例，消息会发到错误账号。
+            hwnd = find_main_window(pid=self._main_pid)
             if hwnd:
                 break
         if not hwnd:
@@ -409,6 +418,7 @@ class WeChatListenerCompat4113:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
         self._main_hwnd = hwnd
+        self._main_pid = _window_pid(hwnd)
         # 托盘拉起后的窗口渲染需要时间，立刻点击搜索框会全部落空
         # （2026-08-30 21:09 实测 4 连败），等它稳定后再返回。
         time.sleep(2.5)
@@ -430,7 +440,10 @@ class WeChatListenerCompat4113:
             return
         self._closed = True
         self.running = False
-        for hwnd in list(self._sessions.values()):
+        # 只关闭由机器人打开的独立窗口；用户手动打开的窗口保持不动。
+        for hwnd, opened_by_bot in list(self._sessions.values()):
+            if not opened_by_bot:
+                continue
             try:
                 user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
             except Exception:
@@ -514,7 +527,8 @@ class WeChatListenerCompat4113:
 
     def _get_or_open_session(self, chat_name):
         name = str(chat_name).strip()
-        hwnd = self._sessions.get(name)
+        entry = self._sessions.get(name)
+        hwnd = entry[0] if entry else None
         if hwnd and user32.IsWindow(hwnd) and _window_title(hwnd) == name:
             # 4.1.13 独立窗口闲置很久后输入管线会假死（实测渲染正常但
             # 鼠标键盘全部无效）。超过 TTL 后下次发送换新窗口：只关机器人
@@ -524,10 +538,11 @@ class WeChatListenerCompat4113:
             if time.monotonic() - opened_at > _SUB_WINDOW_TTL_SECONDS:
                 logger.info("独立窗口超过 %gs，换新 chat=%s",
                             _SUB_WINDOW_TTL_SECONDS, name)
-                try:
-                    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-                except Exception:
-                    pass
+                if entry[1]:
+                    try:
+                        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                    except Exception:
+                        pass
                 self._sessions.pop(name, None)
                 time.sleep(0.6)
             else:
@@ -539,13 +554,14 @@ class WeChatListenerCompat4113:
         for h, _p, t, _c in find_weixin_windows():
             if t == name:
                 logger.info("复用已存在的独立窗口 chat=%s hwnd=%s", name, h)
-                self._sessions[name] = h
+                # 用户手动打开的窗口标记 opened_by_bot=False，close/TTL 不关闭。
+                self._sessions[name] = (h, False)
                 self._session_opened_at[name] = time.monotonic()
                 return h
         with self._main_lock:
             main_hwnd = self._ensure_main()
             hwnd = self._open_subwindow_via_search(main_hwnd, name)
-            self._sessions[name] = hwnd
+            self._sessions[name] = (hwnd, True)
             self._session_opened_at[name] = time.monotonic()
             logger.info("独立窗口已打开 chat=%s hwnd=%s", name, hwnd)
             return hwnd
@@ -600,7 +616,6 @@ class WeChatListenerCompat4113:
 
         语音回退路径: 右 Alt 录音只需要目标会话位于前台窗口, 独立窗口
         打不开(搜索竞态/窗口被占用)时, 主窗口内联选择同样可用。"""
-        import re as _re
         scale = _logical_scale(main_hwnd)
         r = _window_rect(main_hwnd)
         sx = r.left + int(_MAIN_SEARCH_LOGICAL[0] * scale)
@@ -742,6 +757,7 @@ class WeChatListenerCompat4113:
                 if _window_title(hwnd) != name:
                     self._sessions.pop(name, None)
                     hwnd = self._get_or_open_session(name)
+                started_ms = int(time.time() * 1000)
                 try:
                     self._dispatch_send(hwnd, kind, data, name)
                 except Exception:
@@ -758,9 +774,26 @@ class WeChatListenerCompat4113:
                     time.sleep(0.6)
                     hwnd = self._get_or_open_session(name)
                     self._dispatch_send(hwnd, kind, data, name)
+                # 出站回读确认：查询本地数据库验证消息已入库。确认失败只记
+                # 日志（结果未知，绝不重试——retry_safe=False 语义）。
+                self._confirm_outgoing_receipt(name, started_ms)
                 return True
             finally:
                 self.command_active = False
+
+    def _confirm_outgoing_receipt(self, name, started_ms):
+        check = self.receipt_check
+        if check is None:
+            return
+        try:
+            found, matched = check(name, started_ms, timeout=5.0)
+            logger.info(
+                "出站回读确认 target=%s found=%s matched_create_time=%s",
+                name, found, matched)
+        except Exception as exc:
+            logger.warning(
+                "出站回读确认失败（结果未知，不重试） target=%s: %s",
+                name, exc)
 
     def _dispatch_send(self, hwnd, kind, data, name):
         if kind == "text":
@@ -870,6 +903,8 @@ class WeChatListenerCompat4113:
             user32.SetForegroundWindow(hwnd)
             user32.keybd_event(VK_MENU, 0, 2, 0)
             if user32.GetForegroundWindow() == hwnd:
+                # 立即撤销置顶，避免微信窗口永久盖住用户的其他窗口。
+                user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE_NOSIZE)
                 return True
             time.sleep(0.35)
         return user32.GetForegroundWindow() == hwnd
@@ -901,6 +936,7 @@ class WeChatListenerCompat4113:
             time.sleep(0.1)
         else:
             raise RuntimeError("剪贴板打开失败")
+        handle = None
         try:
             user32.EmptyClipboard()
             data = text.encode("utf-16-le") + b"\x00\x00"
@@ -908,8 +944,12 @@ class WeChatListenerCompat4113:
             ptr = kernel32.GlobalLock(handle)
             ctypes.memmove(ptr, data, len(data))
             kernel32.GlobalUnlock(handle)
-            user32.SetClipboardData(CF_UNICODETEXT, handle)
+            if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+                raise RuntimeError("剪贴板写入失败")
+            handle = None  # 成功时句柄所有权转移给系统
         finally:
+            if handle is not None:
+                kernel32.GlobalFree(handle)
             user32.CloseClipboard()
 
     def _clipboard_set_image(self, path):
@@ -956,7 +996,13 @@ class WeChatListenerCompat4113:
             stride = ((w_px * 3 + 3) // 4) * 4
             bmi = BMIH(ctypes.sizeof(BMIH), w_px, h_px, 1, 24, 0, 0, 0, 0, 0, 0)
             pixels = ctypes.create_string_buffer(stride * h_px)
-            gdi32.GetDIBits(mem_dc, hbmp, 0, h_px, pixels, ctypes.byref(bmi), 0)
+            if not gdi32.GetDIBits(mem_dc, hbmp, 0, h_px, pixels, ctypes.byref(bmi), 0):
+                # GetDIBits 失败时 pixels 全零，直接入剪贴板会让用户粘贴全黑图。
+                gdi32.DeleteDC(mem_dc)
+                user32.ReleaseDC(None, hdc_screen)
+                gdiplus.GdipDisposeImage(bitmap)
+                gdiplus.GdiplusShutdown(token)
+                return False
             gdi32.DeleteDC(mem_dc)
             user32.ReleaseDC(None, hdc_screen)
             opened = False
@@ -979,7 +1025,9 @@ class WeChatListenerCompat4113:
                 ctypes.memmove(dib_ptr, ctypes.byref(bmi), ctypes.sizeof(BMIH))
                 ctypes.memmove(dib_ptr + ctypes.sizeof(BMIH), pixels, stride * h_px)
                 kernel32.GlobalUnlock(dib_handle)
-                user32.SetClipboardData(CF_DIB, dib_handle)
+                if not user32.SetClipboardData(CF_DIB, dib_handle):
+                    kernel32.GlobalFree(dib_handle)
+                    return False
             finally:
                 user32.CloseClipboard()
             gdiplus.GdipDisposeImage(bitmap)
